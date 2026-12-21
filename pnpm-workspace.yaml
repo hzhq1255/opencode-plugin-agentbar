@@ -1,0 +1,8 @@
+allowBuilds:
+  msgpackr-extract: true
+minimumReleaseAgeExclude:
+  - "@opencode-ai/plugin"
+  - "@opencode-ai/ai"
+  - "@opencode-ai/client"
+  - "@opencode-ai/protocol"
+  - "@opencode-ai/schema"
