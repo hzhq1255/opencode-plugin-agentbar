@@ -8,6 +8,7 @@ import {
   parseArchive,
   parseBoard,
   parsePerformance,
+  parseUsage,
   sidebar,
 } from "./benchmark";
 
@@ -15,7 +16,18 @@ test("performance uses per-harness scores and request thresholds", () => {
   const part = (source: string, n: number, score: number | null) => ({
     source,
     stats: { n },
-    pooled: { score },
+    pooled: {
+      score,
+      components: {
+        S: { measure: 0.985 },
+        U: { measure: 750 },
+        L: { measure: 0 },
+        R: null,
+        T: { measure: 12.3 },
+        N: { measure: 5 },
+        H: { measure: 0.9 },
+      },
+    },
   });
   const data = {
     contract: "deng-perf-score/1",
@@ -38,14 +50,58 @@ test("performance uses per-harness scores and request thresholds", () => {
   };
   const { rows } = parsePerformance(data);
   expect(rows.map((r) => [r.harness, r.displayScore, r.requests])).toEqual([
-    ["Codex", "1642", 1000],
-    ["Claude Code", "2256", 2000],
+    ["Codex", "1642.2", 1000],
+    ["Claude Code", "2255.9", 2000],
   ]);
+  expect(rows[0].metrics).toEqual({
+    success: "98.5%",
+    tool: "0.75s",
+    wait: "0.00s",
+    reason: "—",
+    output: "12.3 tok/s",
+    calls: "5.0 次/活跃分钟",
+    cache: "90.0%",
+  });
   expect(rows.filter((r) => matchesModel(r, "deepseek claude code"))).toEqual([rows[1]]);
   expect(sidebar(rows, { pins: [rows[1].key], latest: 0, discovered: [] }).pinned).toEqual([rows[1]]);
   expect(compare(rows[0], rows[1], 7, false)).toBeGreaterThan(0);
   expect(() => parsePerformance({ ...data, enabled: false })).toThrow();
   expect(() => parsePerformance({ ...data, period: "24h" })).toThrow();
+});
+
+test("usage groups requests per harness before search and separates unknowns", () => {
+  const item = {
+    model: "future",
+    source: "opencode",
+    effort: "off",
+    requests: 2,
+    origin: "test",
+    evidence: "recorded",
+  };
+  const data = {
+    contract: "deng-effort-usage/1",
+    source: "all",
+    window: "7d",
+    asOf: "2026-12-22T07:00:00Z",
+    items: [
+      item,
+      { ...item, evidence: "selected", requests: 1 },
+      { ...item, effort: "new", requests: 1 },
+      { ...item, evidence: "unknown", requests: 20 },
+      { ...item, source: null },
+      { ...item, source: "codex", effort: "unknown" },
+    ],
+  };
+  const { rows } = parseUsage(data, "7d");
+  expect(rows.filter((r) => matchesModel(r, "opencode off")).map((r) => [r.requests, r.share])).toEqual([
+    [3, 0.75],
+  ]);
+  expect(rows.find((r) => r.effort === "new")?.share).toBe(0.25);
+  expect(rows.find((r) => r.harness === "混合来源")?.requests).toBe(2);
+  expect(rows.find((r) => r.harness === "Codex")?.known).toBe(0);
+  expect(rows.filter((r) => r.effort === "未知").every((r) => r.share === undefined)).toBe(true);
+  expect(() => parseUsage(data, "24h")).toThrow();
+  expect(() => parseUsage({ ...data, items: [{ ...item, requests: -1 }] }, "7d")).toThrow();
 });
 
 test("archive pins are isolated by source and harness", () => {

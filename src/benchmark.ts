@@ -10,6 +10,7 @@ export type Row = {
   preferred: boolean;
   harness?: string;
   requests?: number;
+  metrics?: ReturnType<typeof performanceMetrics>;
 };
 
 export type Board = { round: string; four: Row[]; five: Row[] };
@@ -74,12 +75,32 @@ function harnessName(id: string) {
     claudeCode: "Claude Code",
     opencode: "OpenCode",
     dsh: "DSH",
+    claudeDesktop: "Claude Desktop",
+    omp: "oh-my-pi",
+    pi: "Pi",
   };
   return names[id] ?? id;
 }
 
 export const performanceUrl =
   "https://speed-api.codexradar.com/api/agent-speed/public/perf-scores?source=all&period=7d&scope=codex-cc-native-models-v3";
+
+type Components = Partial<Record<"S" | "U" | "L" | "N" | "H" | "T" | "R", { measure: number | null } | null>>;
+function performanceMetrics(parts: Components = {}) {
+  function value(key: keyof Components, scale: number, unit: string, places = 1) {
+    const n = metric(parts[key]?.measure);
+    return n === undefined ? "—" : (n * scale).toFixed(places) + unit;
+  }
+  return {
+    success: value("S", 100, "%"),
+    tool: value("U", 0.001, "s", 2),
+    wait: value("L", 0.001, "s", 2),
+    calls: value("N", 1, " 次/活跃分钟"),
+    cache: value("H", 100, "%"),
+    output: value("T", 1, " tok/s"),
+    reason: value("R", 1, " tok/s"),
+  };
+}
 
 export function parsePerformance(data: {
   contract: string;
@@ -90,7 +111,11 @@ export function parsePerformance(data: {
   asOf: string;
   models: {
     id: string;
-    bySource: { source: string; stats?: { n: number }; pooled?: { score: number | null } }[];
+    bySource: {
+      source: string;
+      stats?: { n: number };
+      pooled?: { score: number | null; components?: Components };
+    }[];
   }[];
 }) {
   if (
@@ -120,11 +145,72 @@ export function parsePerformance(data: {
         effort: "",
         requests,
         score,
-        displayScore: score.toFixed(0),
+        displayScore: score.toFixed(1),
+        metrics: performanceMetrics(part.pooled?.components),
         preferred: false,
       });
     }
   }
+  return { date: new Date(data.asOf).toISOString().slice(0, 16).replace("T", " ") + " UTC", rows };
+}
+
+export type UsageWindow = "7d" | "24h";
+type UsageItem = {
+  model: string;
+  source: string | null;
+  effort: string;
+  evidence: string;
+  origin: string;
+  requests: number;
+};
+export function parseUsage(
+  data: { contract: string; source: string; window: string; asOf: string; items: UsageItem[] },
+  period: UsageWindow,
+) {
+  if (
+    data?.contract !== "deng-effort-usage/1" ||
+    data.source !== "all" ||
+    data.window !== period ||
+    !Number.isFinite(Date.parse(data.asOf)) ||
+    !Array.isArray(data.items)
+  )
+    throw new Error("推理强度数据不可用");
+  const groups = new Map<
+    string,
+    { model: string; harness: string; known: number; counts: Map<string, number> }
+  >();
+  for (const item of data.items) {
+    const model = label(item.model),
+      source = label(item.source);
+    if (!model || !Number.isSafeInteger(item.requests) || item.requests < 0)
+      throw new Error("强度请求数异常");
+    const key = JSON.stringify([model, source]);
+    const group = groups.get(key) ?? {
+      model,
+      harness: source ? harnessName(source) : "混合来源",
+      known: 0,
+      counts: new Map<string, number>(),
+    };
+    const effort = item.evidence === "unknown" || item.effort === "unknown" ? "" : label(item.effort);
+    if (effort) group.known += item.requests;
+    group.counts.set(effort, (group.counts.get(effort) ?? 0) + item.requests);
+    groups.set(key, group);
+  }
+  const rows = [...groups.values()]
+    .sort((a, b) => b.known - a.known)
+    .flatMap(({ model, harness, known, counts }) =>
+      [...counts]
+        .sort(([a, x], [b, y]) => Number(!a) - Number(!b) || y - x)
+        .map(([effort, requests]) => ({
+          model,
+          name: modelName(model),
+          harness,
+          effort: effort || "未知",
+          requests,
+          known,
+          share: effort && known ? requests / known : undefined,
+        })),
+    );
   return { date: new Date(data.asOf).toISOString().slice(0, 16).replace("T", " ") + " UTC", rows };
 }
 
@@ -209,7 +295,7 @@ export function sidebar(rows: Row[], settings: Settings) {
 
 export const columns = ["智商", "分钟", "美元", "性价比", "模型", "强度"];
 const efforts = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
-export function matchesModel(row: Row, query: string) {
+export function matchesModel(row: Pick<Row, "name" | "model" | "effort" | "harness">, query: string) {
   const value = `${row.name} ${row.model} ${row.effort} ${row.harness ?? ""}`.toLowerCase();
   return query
     .toLowerCase()
