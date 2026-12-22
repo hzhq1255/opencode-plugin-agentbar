@@ -9,12 +9,16 @@ import {
   columns,
   compact,
   compare,
-  discover,
+  parseGemini,
+  releaseDates,
+  representatives,
+  vendor,
   matchesModel,
   numeric,
   parseBoard,
-  parseArchive,
   parsePerformance,
+  parseUsage,
+  type UsageWindow,
   performanceUrl,
   sidebar,
   type Board,
@@ -39,13 +43,16 @@ function refreshInterval() {
 
 function setup(ctx: Plugin.Context) {
   const [settings, update] = ctx.storage.store<Settings>("sidebar", {
-    initial: { pins: [], discovered: [], latest: 2 },
+    initial: { pins: [], latest: 2 },
   });
   const [board, setBoard] = createSignal<Board>({ round: "", four: [], five: [] });
   const [failed, setFailed] = createSignal(false);
-  const [archive, setArchive] = createSignal({ date: "", rows: [] as Row[] });
-  const [archiveFailed, setArchiveFailed] = createSignal(false);
-  const archivedPins = createMemo(() => sidebar(archive().rows, settings).pinned);
+  const [gemini, setGemini] = createSignal<Row[]>([]);
+  const [geminiFive, setGeminiFive] = createSignal<Row[]>([]);
+  const [fiveFailed, setFiveFailed] = createSignal(false);
+  const five = () => settings.taskSet !== "four";
+  const taskLabel = () => (five() ? "五题" : "四题");
+  const [geminiFailed, setGeminiFailed] = createSignal(false);
   const { dialog } = ctx.ui;
   const text = () => ctx.theme.text;
   const action = () => text().action.primary.base;
@@ -55,11 +62,10 @@ function setup(ctx: Plugin.Context) {
     });
   const [performance, setPerformance] = createSignal({ date: "", rows: [] as Row[] });
   const [performanceFailed, setPerformanceFailed] = createSignal(false);
-  const perfPins = createMemo(() => sidebar(performance().rows, settings).pinned);
   const requests = new Map<string, AbortController>();
   async function loadSource(
     url: string,
-    consume: (response: Response) => Promise<void>,
+    consume: (response: Response, signal: AbortSignal) => Promise<void>,
     failure: (value: boolean) => void,
   ) {
     if (requests.has(url)) return;
@@ -69,7 +75,7 @@ function setup(ctx: Plugin.Context) {
     try {
       const result = await fetch(url, { signal: controller.signal });
       if (!result.ok) throw new Error(String(result.status));
-      await consume(result);
+      await consume(result, controller.signal);
       failure(false);
     } catch {
       failure(true);
@@ -78,7 +84,51 @@ function setup(ctx: Plugin.Context) {
       requests.delete(url);
     }
   }
-  function load() {
+  type UsageState = { data?: ReturnType<typeof parseUsage>; failed: boolean };
+  const [usageCache, setUsageCache] = createSignal<Partial<Record<UsageWindow, UsageState>>>({});
+  const [dates, setDates] = createSignal(new Map<string, string>());
+  const [datesFailed, setDatesFailed] = createSignal(false);
+  let datesUpdated = 0;
+  const directory = createMemo(() => {
+    const rows = five() ? [...geminiFive(), ...board().five] : [...gemini(), ...board().four];
+    return rows.map((row) => ({ ...row, released: dates().get(row.model) }));
+  });
+  const overview = createMemo(() => sidebar(directory(), settings));
+  const tools = createMemo(() => [
+    "",
+    ...new Set(
+      directory()
+        .flatMap((r) => (r.harness ? [r.harness] : []))
+        .sort(),
+    ),
+  ]);
+  function loadUsage(period: UsageWindow, refresh = false) {
+    const cached = usageCache()[period];
+    if (!refresh && cached && !cached.failed) return;
+    const store = (state: UsageState) => setUsageCache((prev) => ({ ...prev, [period]: state }));
+    store({ data: cached?.data, failed: false });
+    return loadSource(
+      `https://speed-api.codexradar.com/api/agent-speed/public/effort-usage?source=all&window=${period}`,
+      async (response) => {
+        store({ data: parseUsage(await response.json(), period), failed: false });
+      },
+      (failed) => {
+        if (failed) store({ data: cached?.data, failed: true });
+      },
+    );
+  }
+  async function load() {
+    if (Date.now() - datesUpdated >= 3600000)
+      void loadSource(
+        "https://models.dev/api.json",
+        async (response) => {
+          setDates(releaseDates(await response.json()));
+          datesUpdated = Date.now();
+        },
+        setDatesFailed,
+      );
+    if (usageCache()["24h"]) void loadUsage("24h", true);
+    void loadUsage("7d", true);
     void loadSource(
       performanceUrl,
       async (response) => {
@@ -86,39 +136,80 @@ function setup(ctx: Plugin.Context) {
       },
       setPerformanceFailed,
     );
-    void loadSource(
-      "https://codexradar.com/data/intelligence-efficiency.json",
-      async (response) => {
-        setArchive(parseArchive(await response.json()));
-      },
-      setArchiveFailed,
-    );
-    void loadSource(
+    const tasks = loadSource(
       "https://codexradar.com/",
       async (response) => {
         const next = parseBoard(await response.text());
         setBoard(next);
-        if (next.four.some((r) => !settings.discovered.includes(r.model))) {
-          await save((draft) => {
-            draft.discovered = discover(next.four, draft.discovered);
-          });
-        }
       },
       setFailed,
     );
+    const google = loadSource(
+      "https://geminiradar.com/",
+      async (page, signal) => {
+        async function read(path: string) {
+          const response = await fetch(`https://geminiradar.com${path}`, { signal });
+          if (!response.ok) throw new Error(String(response.status));
+          return response.text();
+        }
+        const entry = (await page.text()).match(/src=["'](\/assets\/home-[\da-f]+\.js)["']/)?.[1];
+        if (!entry) throw new Error("Gemini 页面入口缺失");
+        const [raw, script] = await Promise.all([read("/model-iq-data.json"), read(entry)]);
+        const path = script.match(/\/assets\/model-iq-metrics-[\da-f]+\.json/)?.[0];
+        if (!path) throw new Error("Gemini 逐题指标缺失");
+        const metrics = JSON.parse(await read(path));
+        setGemini(parseGemini(raw, metrics));
+        await loadSource(
+          "https://geminiradar.com/model-iq-nailong.json",
+          async (response) => {
+            setGeminiFive(parseGemini(raw, metrics, await response.json()));
+          },
+          setFiveFailed,
+        );
+      },
+      setGeminiFailed,
+    );
+    await Promise.all([tasks, google]);
   }
-  const status = () => (failed() ? "刷新失败" : "加载中…");
+  const taskError = () =>
+    [
+      failed() || (five() && board().round && !board().five.length) ? "Codex" : "",
+      geminiFailed() || (five() && fiveFailed()) ? "Gemini" : "",
+    ]
+      .filter(Boolean)
+      .join("、");
   const date = () => board().round.replace(/^.*(\d{4})(\d{2})(\d{2})$/, "$2/$3");
   const tabs = ["全部", "固定", "最新", "性价比优选"];
 
-  type Source = "four" | "five" | "archive" | "performance";
+  const sources = ["overview", "performance", "usage"] as const;
+  type Source = (typeof sources)[number];
   function open() {
     dialog.show(() => <Ranking />);
     dialog.set({ size: "xlarge", centered: true });
   }
   function Ranking() {
     const [tab, setTab] = createSignal(0);
-    const [source, setSource] = createSignal<Source>("four");
+    const [source, setSource] = createSignal<Source>("overview");
+    const home = () => source() === "overview";
+    const [brand, setBrand] = createSignal("");
+    const [effort, setEffort] = createSignal("");
+    const brands = createMemo(() => [
+      "",
+      ...new Set(
+        directory()
+          .map((r) => vendor(r.model))
+          .sort(),
+      ),
+    ]);
+    const levels = createMemo(() => [
+      "",
+      ...new Set(
+        directory()
+          .flatMap((r) => (r.effort ? [r.effort] : []))
+          .sort(),
+      ),
+    ]);
+    const nextChoice = (list: string[], value: string) => list[(list.indexOf(value) + 1) % list.length];
     const [query, setQuery] = createSignal("");
     const [commandQuery, setCommandQuery] = createSignal("");
     const [editing, setEditing] = createSignal(false);
@@ -132,64 +223,74 @@ function setup(ctx: Plugin.Context) {
         .trim()
         .split(/\s+/)
         .every((part) => value.toLowerCase().includes(part));
-    const historical = () => source() === "archive";
     const perf = () => source() === "performance";
-    const all = () =>
-      perf()
-        ? performance().rows
-        : historical()
-          ? archive().rows
-          : source() === "five"
-            ? board().five
-            : board().four;
+    const usage = () => source() === "usage";
+    const [period, setPeriod] = createSignal<UsageWindow>("7d");
+    const usageState = () => usageCache()[period()];
+    const usageAll = () => usageState()?.data?.rows ?? [];
+    function chooseWindow(next: UsageWindow) {
+      setPeriod(next);
+      setIndex(0);
+      loadUsage(next);
+    }
+    const all = () => (home() ? directory() : performance().rows);
     const [harness, setHarness] = createSignal("");
-    const harnesses = createMemo(() => [
-      "",
-      ...new Set(all().flatMap((r) => (r.harness ? [r.harness] : []))),
-    ]);
-    const fields = () =>
-      perf()
-        ? [4, 6, 0, 7]
-        : historical()
-          ? [4, 6, 5, 0, 1, 2]
-          : source() === "four"
-            ? [4, 5, 0, 1, 2, 3]
-            : [4, 5, 0, 1, 2];
-    const sections = createMemo(() => sidebar(all(), settings));
-    const sources = () =>
-      (["four", "five", "performance", "archive"] as Source[]).filter(
-        (s) => s !== "five" || board().five.length,
-      );
-    const groups = () => (historical() || perf() ? [0, 1] : source() === "five" ? [0, 2, 1] : [0, 2, 1, 3]);
-    const error = () => (perf() ? performanceFailed() : historical() ? archiveFailed() : failed());
-    const [column, setColumn] = createSignal(0);
+    const harnesses = createMemo(() =>
+      home()
+        ? tools()
+        : ["", ...new Set((usage() ? usageAll() : all()).flatMap((r) => (r.harness ? [r.harness] : [])))],
+    );
+    const fields = () => (home() ? [4, 6, 5, 0, 1, 2] : [4, 6, 0, 7]);
+    const sections = createMemo(() => (home() ? overview() : sidebar(all(), settings)));
+    const groups = () =>
+      home() ? (directory().some((r) => r.preferred) ? [0, 2, 1, 3] : [0, 2, 1]) : [0, 1];
+    const error = () => (home() ? taskError() : usage() ? usageState()?.failed : performanceFailed());
+    const [column, setColumn] = createSignal(-1);
     const [reverse, setReverse] = createSignal(false);
     const [index, setIndex] = createSignal(0);
     const [detail, setDetail] = createSignal("");
     let previous = 0;
     const rows = createMemo(() => {
+      if (usage()) return [];
       if (detail()) return all().filter((r) => r.model === detail());
-      const match = (r: Row) => (!harness() || harness() === r.harness) && matchesModel(r, query());
+      const match = (r: Row) =>
+        (!harness() || harness() === r.harness) &&
+        (!brand() || vendor(r.model) === brand()) &&
+        (!effort() || r.effort === effort()) &&
+        matchesModel(r, query());
       if (tab() === 1) return sections().pinned.filter(match);
-      if (tab() === 2)
-        return sections().latest.flatMap(({ model }) =>
-          all().filter((r) => r.model === model && matchesModel(r, query())),
-        );
+      if (home()) {
+        const matches = all().filter((r) => match(r) && (tab() !== 3 || r.preferred));
+        if (tab() === 2) return overview().latest.filter(match);
+        if (column() === -1) {
+          const list = representatives(matches, settings);
+          return reverse() ? list.reverse() : list;
+        }
+        const sorted = matches.sort((a, b) => compare(a, b, column(), reverse()));
+        const seen = new Set<string>();
+        return sorted.filter((r) => !seen.has(r.model) && seen.add(r.model));
+      }
       const filtered = all().filter(match);
       return filtered
         .filter((r) => tab() !== 3 || r.preferred)
         .sort((a, b) => compare(a, b, column(), reverse()));
     });
-    const selected = () => Math.max(0, Math.min(index(), rows().length - 1));
+    const usageRows = createMemo(() =>
+      usage()
+        ? usageAll().filter((r) => (!harness() || harness() === r.harness) && matchesModel(r, query()))
+        : [],
+    );
+    const count = () => (usage() ? usageRows().length : rows().length);
+    const selected = () => Math.max(0, Math.min(index(), count() - 1));
     const current = () => rows()[selected()];
     const page = Math.max(1, Math.min(14, ctx.renderer.height - 16));
     const offset = () => Math.floor(selected() / page) * page;
     function turnPage(direction: -1 | 1) {
       const target = offset() + direction * page;
-      if (target >= 0 && target < rows().length) setIndex(target);
+      if (target >= 0 && target < count()) setIndex(target);
     }
     function move(step: number) {
-      setIndex(Math.max(0, Math.min(rows().length - 1, selected() + step)));
+      setIndex(Math.max(0, Math.min(count() - 1, selected() + step)));
     }
     function pin(row = current()) {
       if (!row) return;
@@ -225,13 +326,16 @@ function setup(ctx: Plugin.Context) {
       setIndex(rows().indexOf(row));
     }
     function selectSource(next: Source) {
+      setBrand("");
+      setEffort("");
+      if (next === "usage") loadUsage(period());
       setHarness("");
       setEditing(false);
       setQuery("");
       setSource(next);
       setDetail("");
       setTab(0);
-      setColumn(0);
+      setColumn(next === "overview" ? -1 : 0);
       setIndex(0);
       setReverse(false);
     }
@@ -247,10 +351,15 @@ function setup(ctx: Plugin.Context) {
       setTab(0);
       setIndex(0);
       setReverse(false);
-      const order = [...fields()].sort((a, b) => a - b);
+      const order = home() ? [-1, ...fields()] : [...fields()].sort((a, b) => a - b);
       setColumn(order[(order.indexOf(column()) + step + order.length) % order.length]);
     }
     function switchTab() {
+      if (usage()) return chooseWindow(period() === "7d" ? "24h" : "7d");
+      if (home()) {
+        setColumn(-1);
+        setReverse(false);
+      }
       setDetail("");
       const order = groups();
       setTab(order[(order.indexOf(tab()) + 1) % order.length]);
@@ -292,14 +401,32 @@ function setup(ctx: Plugin.Context) {
       down: () => move(1),
       pageup: () => turnPage(-1),
       pagedown: () => turnPage(1),
-      left: () => sort(-1),
-      right: () => sort(1),
+      left: () => (usage() ? chooseWindow("7d") : sort(-1)),
+      right: () => (usage() ? chooseWindow("24h") : sort(1)),
       "shift+up": () => reorder(-1),
       "shift+down": () => reorder(1),
       space: () => pin(),
       return: () => inspect(),
       escape: () => (preferences() ? setPreferences(false) : back()),
       tab: switchTab,
+      v: () => {
+        if (home() && !detail()) {
+          setBrand(nextChoice(brands(), brand()));
+          setIndex(0);
+        }
+      },
+      e: () => {
+        if (home() && !detail()) {
+          setEffort(nextChoice(levels(), effort()));
+          setIndex(0);
+        }
+      },
+      p: () => {
+        if (preferences())
+          void save((draft) => {
+            draft.preferredHarness = nextChoice(tools(), draft.preferredHarness ?? "");
+          });
+      },
       h: () => {
         if (!detail()) {
           setHarness(harnesses()[(harnesses().indexOf(harness()) + 1) % harnesses().length]);
@@ -314,16 +441,44 @@ function setup(ctx: Plugin.Context) {
       n: () => {
         setPreferences(!preferences());
       },
-      b: () => selectSource(sources()[(sources().indexOf(source()) + 1) % sources().length]),
+      t: () => {
+        if (!preferences()) return;
+        const next = five() ? "four" : "five";
+        void save((draft) => {
+          draft.taskSet = next;
+        });
+        selectSource("overview");
+      },
+      g: () => {
+        if (preferences())
+          void save((draft) => {
+            draft.latestVendor = nextChoice(brands(), draft.latestVendor ?? "");
+          });
+      },
+      b: () => selectSource(sources[(sources.indexOf(source()) + 1) % sources.length]),
     };
     const helpHeight = Math.max(3, ctx.renderer.height - 10);
     function slide(step: number) {
       setScroll((v) => Math.max(0, Math.min(v + step, helpRows().length - helpHeight)));
     }
     const helpActions: Record<string, () => void> = {
+      n: () => invoke("n"),
+      p: () => invoke("p"),
+      t: () => invoke("t"),
+      g: () => invoke("g"),
+      b: () => invoke("b"),
+      v: () => {
+        if (home() && !detail()) invoke("v");
+      },
+      e: () => {
+        if (home() && !detail()) invoke("e");
+      },
+      h: () => {
+        if (!detail() && (home() || usage() || perf())) invoke("h");
+      },
       "?": toggleHelp,
       escape: toggleHelp,
-      return: toggleHelp,
+      return: () => invoke("return"),
       "/": search,
       up: () => slide(-1),
       down: () => slide(1),
@@ -353,20 +508,19 @@ function setup(ctx: Plugin.Context) {
         },
       })),
     }));
-    const order = () => ([0, 3, 7].includes(column()) !== reverse() ? "↓" : "↑");
+    const order = () => ([0, 3, 7, 8].includes(column()) !== reverse() ? "↓" : "↑");
     const title = () => (detail() ? current()?.name : "");
     const labels = {
-      four: "智力四题 · 每题均值",
-      five: "智力五题 · 合计",
+      overview: "模型评测",
       performance: "运行性能",
-      archive: "多厂商 · 历史",
+      usage: "强度分布",
     };
     const basis = () =>
-      perf()
-        ? `AgentSpeed · 近7天 · ${performance().date}`
-        : historical()
-          ? `${archive().date} · 历史均值`
-          : `${source() === "five" ? "五题总分" : date()} · Harness 未披露`;
+      home()
+        ? `${detail() ? "全部组合" : tab() === 2 ? "最新发布" : "模型评测"} · ${taskLabel()}`
+        : usage()
+          ? `AgentSpeed · ${usageState()?.data?.date ?? "强度分布"}`
+          : `AgentSpeed · 近7天 · ${performance().date}`;
     function Option(p: { label: string; active: boolean; run: () => void }) {
       return (
         <box
@@ -401,7 +555,7 @@ function setup(ctx: Plugin.Context) {
           ? "搜索命令或按键"
           : perf()
             ? "搜索模型或 Harness"
-            : historical()
+            : usage() || home()
               ? "搜索模型、Harness 或强度"
               : "搜索模型或强度";
       return (
@@ -444,38 +598,50 @@ function setup(ctx: Plugin.Context) {
       pageup: "pgup",
       pagedown: "pgdn",
     };
+    const keyLabel = (key: string) =>
+      ["p", "t", "g"].includes(key) && !preferences() ? `n → ${key}` : (keyNames[key] ?? key);
     const helpRows = createMemo(() => {
       const items: { name: string; keys: string[] }[] = [];
       function group(title: string, entries: [string, string[]][]) {
-        const found = entries.filter(([name, keys]) =>
-          matches([title, name, ...keys, ...keys.map((k) => keyNames[k])].join(" ")),
-        );
+        const found = entries
+          .filter(([, keys]) => !usage() || !["return", "space", "shift+up", "s"].includes(keys[0]))
+          .filter(([name, keys]) => matches([title, name, ...keys, ...keys.map(keyLabel)].join(" ")));
         if (found.length)
           items.push({ name: title, keys: [] }, ...found.map(([name, keys]) => ({ name, keys })));
       }
+      const primary: [string, string[]][] = [];
+      if (home() && !detail())
+        primary.push(["切换厂商", ["v"]], ["切换 Harness（工具）", ["h"]], ["切换思考强度", ["e"]]);
+      else if (!detail() && (usage() || perf())) primary.push(["切换 Harness（工具）", ["h"]]);
+      primary.push(
+        [detail() ? "返回列表" : home() ? "展开模型全部组合" : perf() ? "对比工具" : "对比强度", ["return"]],
+        [preferences() ? "关闭设置" : "设置 · 最新数量", ["n"]],
+        ["切换评测集 · 五题 / 四题", ["t"]],
+        ["切换最新模型的厂商", ["g"]],
+        ["切换首选 Harness（工具）", ["p"]],
+      );
+      group(labels[source()], primary);
       group("导航", [
-        ["上一档 / 下一档", ["up", "down"]],
+        ["上一行 / 下一行", ["up", "down"]],
         ["上一页 / 下一页", ["pageup", "pagedown"]],
-        [detail() ? "返回榜单" : "查看模型详情", ["return"]],
-        ["切换分组", ["tab"]],
-        ["切换榜单", ["b"]],
-        ["返回", ["escape", "?"]],
+        [usage() ? "切换时间范围" : "切换视图", ["tab"]],
+        ["切换数据来源", ["b"]],
+        ["关闭帮助", ["escape", "?"]],
       ]);
       group("搜索与排序", [
         ["搜索模型、Harness 或强度", ["/"]],
-        ["切换 Harness（性能与历史榜）", ["h"]],
-        ["切换排序列", ["left", "right"]],
+        [usage() ? "7 天 / 24 小时" : "切换排序列", ["left", "right"]],
         ["反转排序", ["s"]],
       ]);
       group("侧边栏", [
         ["固定 / 取消固定", ["space"]],
         ["固定 · 上移 / 下移", ["shift+up", "shift+down"]],
-        ["最新模型数量", ["n"]],
       ]);
       return items;
     });
     function invoke(key: string) {
       toggleHelp();
+      if (["p", "t", "g"].includes(key)) setPreferences(true);
       if (key === "?" || key === "escape") return;
       if (key.startsWith("shift+") && (tab() !== 1 || detail())) {
         setDetail("");
@@ -519,7 +685,7 @@ function setup(ctx: Plugin.Context) {
                           }}
                         >
                           <text fg={text().feedback.warning.base}>
-                            <b>{keyNames[key] ?? key}</b>
+                            <b>{keyLabel(key)}</b>
                           </text>
                         </box>
                       )}
@@ -532,8 +698,15 @@ function setup(ctx: Plugin.Context) {
           </For>
           <Show when={helpRows().length > helpHeight}>
             <box flexDirection="row" gap={2}>
-              <Button label="上一页" run={helpActions.pageup} />
-              <Button label="下一页" run={helpActions.pagedown} />
+              <Show when={scroll() > 0}>
+                <Button label="pgup 上一页" run={helpActions.pageup} />
+              </Show>
+              <text
+                fg={text().muted}
+              >{`${scroll() + 1}–${Math.min(scroll() + helpHeight, helpRows().length)} / ${helpRows().length}`}</text>
+              <Show when={scroll() + helpHeight < helpRows().length}>
+                <Button label="pgdn 下一页" run={helpActions.pagedown} />
+              </Show>
             </box>
           </Show>
         </box>
@@ -597,9 +770,17 @@ function setup(ctx: Plugin.Context) {
                 label={preferences() ? "完成" : detail() ? "返回" : "关闭"}
                 run={actions.escape}
               />
+              <Show when={usage()}>
+                <Command icon="h" label="切换工具" run={actions.h} />
+                <Command icon="tab" label="时间范围" run={actions.tab} />
+              </Show>
               <Show when={current()}>
                 <Show when={!detail()}>
-                  <Command icon="↵" label={perf() ? "对比工具" : "对比强度"} run={actions.return} />
+                  <Command
+                    icon="↵"
+                    label={home() ? "全部组合" : perf() ? "对比工具" : "对比强度"}
+                    run={actions.return}
+                  />
                 </Show>
                 <Command
                   icon={settings.pins.includes(current()?.key) ? "☑" : "☐"}
@@ -625,13 +806,13 @@ function setup(ctx: Plugin.Context) {
               <Command icon="?" label="帮助" run={toggleHelp} />
             </Show>
           </box>
-          <Show when={!editing() && rows().length > page}>
+          <Show when={!editing() && count() > page}>
             <box flexDirection="row" gap={2}>
               <Show when={offset() > 0}>
                 <Command icon={keyNames.pageup} label="上一页" run={actions.pageup} />
               </Show>
-              <text fg={text().muted}>{`${offset() / page + 1}/${Math.ceil(rows().length / page)}`}</text>
-              <Show when={offset() + page < rows().length}>
+              <text fg={text().muted}>{`${offset() / page + 1}/${Math.ceil(count() / page)}`}</text>
+              <Show when={offset() + page < count()}>
                 <Command icon={keyNames.pagedown} label="下一页" run={actions.pagedown} />
               </Show>
             </box>
@@ -647,16 +828,18 @@ function setup(ctx: Plugin.Context) {
               <b>
                 AgentBar · {basis()} {title()}
               </b>
-              {`   ${rows().length} ${perf() ? "组" : "档"}`}
-              {error() ? " 刷新失败" : ""}
+              {`   ${count()} ${home() && !detail() && tab() !== 1 ? "个模型" : perf() || home() ? "组" : "档"}`}
+              {error() ? ` ${home() ? taskError() : ""}刷新失败` : ""}
             </text>
             <box flexDirection="row" gap={2}>
-              <Button label="侧边栏设置" run={actions.n} active={preferences()} />
+              <Button label="n 设置" run={actions.n} active={preferences()} />
             </box>
           </box>
           <Show when={preferences()}>
             <box flexDirection="row" gap={2} flexWrap="wrap">
-              <text fg={text().muted}>侧边栏额外显示的新模型</text>
+              <Button label={`t 评测集 ${taskLabel()}`} run={actions.t} />
+              <Button label={`g 最新厂商 ${settings.latestVendor || "全部"}`} run={actions.g} />
+              <text fg={text().muted}>最新</text>
               <For each={[0, 1, 2, 3, 4, 5]}>
                 {(n) => (
                   <Option
@@ -670,137 +853,275 @@ function setup(ctx: Plugin.Context) {
                   />
                 )}
               </For>
+              <Button label={`p 首选工具 ${settings.preferredHarness || "自动"}`} run={actions.p} />
               <Button label="完成" run={() => setPreferences(false)} />
             </box>
           </Show>
           <box flexDirection="row" gap={3} flexWrap="wrap">
-            <text fg={text().muted}>榜单</text>
-            <For each={sources()}>
+            <text fg={text().muted}>数据</text>
+            <For each={sources}>
               {(s) => <Option label={labels[s]} active={source() === s} run={() => selectSource(s)} />}
             </For>
           </box>
           <Show when={!detail()}>
-            <box flexDirection="row" gap={3} flexWrap="wrap">
-              <text fg={text().muted}>视图</text>
-              <For each={groups()}>
-                {(id) => (
-                  <Option
-                    label={
-                      id === 1
-                        ? `${tabs[id]} ${sections().pinned.length} ${perf() ? "组" : "档"}`
-                        : id === 2
-                          ? `${tabs[id]} ${sections().latest.length} 个`
-                          : tabs[id]
-                    }
-                    active={tab() === id}
-                    run={() => {
-                      setTab(id);
-                      setIndex(0);
-                    }}
-                  />
-                )}
-              </For>
-            </box>
-            <Show when={harnesses().length > 1}>
-              <box flexDirection="row" gap={2} flexWrap="wrap">
-                <text fg={text().muted}>Harness</text>
-                <For each={harnesses()}>
-                  {(h) => (
-                    <Option
-                      label={h || "全部"}
-                      active={harness() === h}
+            <Show
+              when={!usage()}
+              fallback={
+                <box flexDirection="row" gap={3}>
+                  <text fg={text().muted}>时间</text>
+                  <Option label="7 天" active={period() === "7d"} run={() => chooseWindow("7d")} />
+                  <Option label="24 小时" active={period() === "24h"} run={() => chooseWindow("24h")} />
+                  <text fg={text().muted}>Harness</text>
+                  <Button label={harness() || "全部"} run={actions.h} />
+                  <Show when={harness()}>
+                    <Button
+                      label="清除"
                       run={() => {
-                        setHarness(h);
+                        setHarness("");
+                        setIndex(0);
+                      }}
+                    />
+                  </Show>
+                </box>
+              }
+            >
+              <box flexDirection="row" gap={3} flexWrap="wrap">
+                <text fg={text().muted}>视图</text>
+                <For each={groups()}>
+                  {(id) => (
+                    <Option
+                      label={
+                        id === 1
+                          ? `${tabs[id]} ${sections().pinned.length} ${perf() || home() ? "组" : "档"}`
+                          : id === 2
+                            ? `${tabs[id]} ${sections().latest.length} 个`
+                            : tabs[id]
+                      }
+                      active={tab() === id}
+                      run={() => {
+                        setTab(id);
+                        if (home()) {
+                          setColumn(-1);
+                          setReverse(false);
+                        }
                         setIndex(0);
                       }}
                     />
                   )}
                 </For>
               </box>
+              <Show when={home()}>
+                <box flexDirection="row" gap={2} flexWrap="wrap">
+                  <Button label={`v 厂商 ${brand() || "全部"}`} run={actions.v} />
+                  <Button label={`h Harness ${harness() || "全部"}`} run={actions.h} />
+                  <Button label={`e 强度 ${effort() || "全部"}`} run={actions.e} />
+                  <Show when={brand() || harness() || effort()}>
+                    <Button
+                      label="重置"
+                      run={() => {
+                        setBrand("");
+                        setHarness("");
+                        setEffort("");
+                        setIndex(0);
+                      }}
+                    />
+                  </Show>
+                </box>
+              </Show>
+              <Show when={!home() && harnesses().length > 1}>
+                <box flexDirection="row" gap={2} flexWrap="wrap">
+                  <text fg={text().muted}>Harness</text>
+                  <For each={harnesses()}>
+                    {(h) => (
+                      <Option
+                        label={h || "全部"}
+                        active={harness() === h}
+                        run={() => {
+                          setHarness(h);
+                          setIndex(0);
+                        }}
+                      />
+                    )}
+                  </For>
+                </box>
+              </Show>
             </Show>
             <Filter />
           </Show>
-          <Show when={perf()}>
-            <text fg={text().muted}>性能参考值 1000 · 各强度合计 · 有效请求 ≥ 1,000</text>
-          </Show>
-          <box flexDirection="row">
-            <text fg={text().muted}>{" 固定 "}</text>
-            <For each={fields()}>
-              {(col) => (
+          <Show when={usage()}>
+            <text fg={text().muted}>
+              {"  模型                     Harness           强度            请求数    已识别占比"}
+            </text>
+            <For
+              each={usageRows().slice(offset(), offset() + page)}
+              fallback={
+                <text fg={text().base}>
+                  {usageState()?.data ? "暂无匹配记录" : error() ? "强度加载失败" : "加载中…"}
+                </text>
+              }
+            >
+              {(row, i) => (
                 <box
-                  width={[11, 8, 11, 9, 23, 11, 14, 14][col]}
+                  flexDirection="row"
+                  backgroundColor={
+                    selected() === offset() + i() ? ctx.theme.background.raised.high : undefined
+                  }
                   onMouseUp={(e) => {
-                    if (e.button === MouseButton.LEFT) sortBy(col);
+                    if (e.button === MouseButton.LEFT) setIndex(offset() + i());
                   }}
                 >
-                  <text fg={text().muted}>
-                    {col === 6
-                      ? "Harness"
-                      : col === 7
-                        ? "有效请求"
-                        : col === 0 && perf()
-                          ? "性能分"
-                          : col === 0
-                            ? "智商/150"
-                            : col === 2
-                              ? historical()
-                                ? "参考美元"
-                                : "API 美元"
-                              : columns[col]}
-                    {!detail() && tab() === 0 && column() === col ? order().slice(-1) : ""}
+                  <text fg={text().base}>{selected() === offset() + i() ? "› " : "  "}</text>
+                  <text width={25} fg={text().base}>
+                    {row.name}
+                  </text>
+                  <text width={18} fg={text().base}>
+                    {row.harness}
+                  </text>
+                  <text width={12} fg={text().base}>
+                    {row.effort}
+                  </text>
+                  <text fg={text().base}>
+                    {row.requests.toLocaleString("en-US").padStart(10)}
+                    {(row.share === undefined
+                      ? "—"
+                      : row.share > 0 && row.share < 0.001
+                        ? "<0.1%"
+                        : (100 * row.share).toFixed(1) + "%"
+                    ).padStart(12)}
                   </text>
                 </box>
               )}
             </For>
-          </box>
-          <For
-            each={rows().slice(offset(), offset() + page)}
-            fallback={
-              <text fg={text().base}>
-                {all().length
-                  ? "暂无匹配记录"
-                  : error()
-                    ? "刷新失败"
-                    : perf() && performance().date
-                      ? "暂无达标记录"
-                      : "加载中…"}
+            <Show when={usageRows()[selected()]?.known === 0}>
+              <text fg={text().muted}>该组合暂无已识别强度</text>
+            </Show>
+          </Show>
+          <Show when={!usage()}>
+            <Show when={perf()}>
+              <text fg={text().muted}>运行性能 · 参考值 1000 · 各强度合计 · 有效请求 ≥ 1,000</text>
+            </Show>
+            <box flexDirection="row">
+              <text fg={text().muted}>{" 固定 "}</text>
+              <For each={fields()}>
+                {(col) => (
+                  <box
+                    width={home() ? [11, 11, 11, 0, 21, 11, 18][col] : [11, 8, 11, 9, 23, 11, 14, 14][col]}
+                    onMouseUp={(e) => {
+                      if (e.button === MouseButton.LEFT) sortBy(col);
+                    }}
+                  >
+                    <text fg={text().muted}>
+                      {home()
+                        ? ["智商/150", "分钟/题", "美元/题", "", "模型", "强度", "Harness"][col]
+                        : col === 6
+                          ? "Harness"
+                          : col === 7
+                            ? "有效请求"
+                            : col === 0 && perf()
+                              ? "性能分"
+                              : col === 0
+                                ? "智商/150"
+                                : col === 2
+                                  ? "API 美元"
+                                  : columns[col]}
+                      {!detail() && tab() === 0 && column() === col ? order().slice(-1) : ""}
+                    </text>
+                  </box>
+                )}
+              </For>
+            </box>
+            <For
+              each={rows().slice(offset(), offset() + page)}
+              fallback={
+                <text fg={text().base}>
+                  {all().length
+                    ? "暂无匹配记录"
+                    : error()
+                      ? "刷新失败"
+                      : perf() && performance().date
+                        ? "暂无达标记录"
+                        : "加载中…"}
+                </text>
+              }
+            >
+              {(row) => (
+                <box
+                  flexDirection="row"
+                  backgroundColor={current() === row ? ctx.theme.background.raised.high : undefined}
+                >
+                  <box
+                    onMouseUp={(e) => {
+                      if (e.button === MouseButton.LEFT) {
+                        setIndex(rows().indexOf(row));
+                        pin(row);
+                      }
+                    }}
+                  >
+                    <text
+                      fg={action()}
+                    >{`${current() === row ? "›" : " "} ${settings.pins.includes(row.key) ? "[x]" : "[ ]"} `}</text>
+                  </box>
+                  <box
+                    onMouseUp={(e) => {
+                      if (e.button === MouseButton.LEFT) setIndex(rows().indexOf(row));
+                    }}
+                  >
+                    <Show
+                      when={home()}
+                      fallback={
+                        <text
+                          fg={current() === row ? action() : text().base}
+                        >{`${(row.name.length > 22 ? row.name.slice(0, 21) + "…" : row.name).padEnd(22)} ${row.harness ? row.harness.padEnd(14) : ""}${perf() ? `${row.displayScore.padStart(6)}     ${row.requests?.toLocaleString("en-US")}` : `${row.effort.padEnd(10)} ${row.displayScore.padStart(8)}   ${numeric(row.minutes, 2).padStart(7)} ${numeric(row.cost, 3).padStart(8)}`}`}</text>
+                      }
+                    >
+                      <box flexDirection="row">
+                        <text width={21} fg={text().base}>
+                          {row.name.length > 20 ? row.name.slice(0, 19) + "…" : row.name}
+                        </text>
+                        <text width={18} fg={text().base}>
+                          {row.harness || "未披露"}
+                        </text>
+                        <text width={11} fg={text().base}>
+                          {row.effort || "合计"}
+                        </text>
+                        <text width={11} fg={row.preferred ? text().feedback.success.base : text().base}>
+                          {row.displayScore}
+                        </text>
+                        <text width={11} fg={text().base}>
+                          {numeric(row.minutes, 2)}
+                        </text>
+                        <text width={11} fg={text().base}>
+                          {numeric(row.cost, 3)}
+                        </text>
+                      </box>
+                    </Show>
+                  </box>
+                  <Show when={row.preferred && !home()}>
+                    <text fg={text().feedback.success.base}>{"   优选"}</text>
+                  </Show>
+                </box>
+              )}
+            </For>
+            <Show when={home() && current()}>
+              <text fg={text().muted}>
+                {`${current()?.taskDate ? "GeminiRadar" : "CodexRadar · 工具按批次推断"} · ${taskLabel()} · ${current()?.taskDate || date()}${current()?.preferred ? " · 性价比优选" : ""}`}
+                {` · 发布 ${current()?.released ?? "未知"}`}
               </text>
-            }
-          >
-            {(row) => (
-              <box
-                flexDirection="row"
-                backgroundColor={current() === row ? ctx.theme.background.raised.high : undefined}
-              >
-                <box
-                  onMouseUp={(e) => {
-                    if (e.button === MouseButton.LEFT) {
-                      setIndex(rows().indexOf(row));
-                      pin(row);
-                    }
-                  }}
-                >
+            </Show>
+            <Show when={perf() && detail() && current()?.metrics}>
+              {(get) => (
+                <box flexDirection="column">
                   <text
-                    fg={action()}
-                  >{`${current() === row ? "›" : " "} ${settings.pins.includes(row.key) ? "[x]" : "[ ]"} `}</text>
+                    fg={text().base}
+                  >{`${current().harness}   工具成功率 ${get().success}   工具耗时 ${get().tool}   首字等待 ${get().wait}`}</text>
+                  <text fg={text().muted}>{`工具调用 ${get().calls}   缓存命中 ${get().cache}`}</text>
+                  <text fg={text().muted}>{`输出 ${get().output}   思考 ${get().reason}`}</text>
                 </box>
-                <box
-                  onMouseUp={(e) => {
-                    if (e.button === MouseButton.LEFT) setIndex(rows().indexOf(row));
-                  }}
-                >
-                  <text
-                    fg={current() === row ? action() : text().base}
-                  >{`${(row.name.length > 22 ? row.name.slice(0, 21) + "…" : row.name).padEnd(22)} ${row.harness ? row.harness.padEnd(14) : ""}${perf() ? `${row.displayScore.padStart(6)}     ${row.requests?.toLocaleString("en-US")}` : `${row.effort.padEnd(10)} ${row.displayScore.padStart(8)}   ${numeric(row.minutes, 2).padStart(7)} ${numeric(row.cost, 3).padStart(8)}`}`}</text>
-                </box>
-                <Show when={row.preferred}>
-                  <text fg={text().feedback.success.base}>{"   优选"}</text>
-                </Show>
-              </box>
-            )}
-          </For>
-          <Show when={detail() && delta()}>
-            <text fg={text().base}>{delta()}</text>
+              )}
+            </Show>
+            <Show when={home() && detail() && delta()}>
+              <text fg={text().base}>{delta()}</text>
+            </Show>
           </Show>
           <Footer />
         </Show>
@@ -808,25 +1129,28 @@ function setup(ctx: Plugin.Context) {
     );
   }
 
-  function Group(props: { rows: Row[] }) {
+  function Group(props: { rows: Row[]; latest?: boolean }) {
     return (
       <For each={props.rows}>
-        {(row, i) => (
-          <box flexDirection="column">
-            <Show when={props.rows[i() - 1]?.model !== row.model}>
-              <text fg={text().base}>
-                <b>{row.name}</b>
-                {row.harness ? ` · ${row.harness}` : ""}
-              </text>
-            </Show>
-            <text fg={row.preferred ? text().feedback.success.base : text().base}>{compact(row)}</text>
-          </box>
-        )}
+        {(row, i) => {
+          const previous = () => props.rows[i() - 1];
+          return (
+            <box flexDirection="column">
+              <Show when={previous()?.model !== row.model || previous()?.harness !== row.harness}>
+                <text fg={text().base}>
+                  <b>{row.name}</b>
+                  {props.latest && row.released && row.name.length <= 20 ? `  ${row.released}` : ""}
+                </text>
+              </Show>
+              <text fg={row.preferred ? text().feedback.success.base : text().base}>{compact(row)}</text>
+            </box>
+          );
+        }}
       </For>
     );
   }
   function Sidebar() {
-    const visible = createMemo(() => sidebar(board().four, settings));
+    const visible = overview;
     return (
       <box
         width="100%"
@@ -843,10 +1167,15 @@ function setup(ctx: Plugin.Context) {
           <text fg={text().base}>
             <b>AgentBar</b>
           </text>
-          <text fg={text().muted}>{`    四题   ${date()}`}</text>
+          <text fg={text().muted}>{`    ${taskLabel()} · 每题均值 ›`}</text>
         </box>
-        <Show when={failed() || !board().four.length}>
-          <text fg={failed() ? text().feedback.error.base : text().muted}>{status()}</text>
+        <Show when={taskError() || !directory().length}>
+          <text fg={taskError() ? text().feedback.error.base : text().muted}>
+            {taskError() ? `${taskError()} 刷新失败` : "加载中…"}
+          </text>
+        </Show>
+        <Show when={settings.latest && datesFailed()}>
+          <text fg={text().feedback.error.base}>发布日期刷新失败</text>
         </Show>
         <Show when={visible().pinned.length || visible().latest.length}>
           <text fg={text().muted}>{"强度        智商  分钟  美元"}</text>
@@ -854,7 +1183,7 @@ function setup(ctx: Plugin.Context) {
             <text fg={text().feedback.info.base}>
               <b>最新</b>
             </text>
-            <Group rows={visible().latest} />
+            <Group rows={visible().latest} latest />
           </Show>
           <Show when={visible().pinned.length}>
             <text fg={text().feedback.info.base}>
@@ -863,35 +1192,6 @@ function setup(ctx: Plugin.Context) {
             <Group rows={visible().pinned} />
           </Show>
         </Show>
-        <Show when={archivedPins().length}>
-          <text fg={text().muted}>{`历史固定 · ${archive().date}`}</text>
-          <Show when={!visible().pinned.length && !visible().latest.length}>
-            <text fg={text().muted}>强度 智商 分钟 美元</text>
-          </Show>
-          <Group rows={archivedPins()} />
-        </Show>
-        <Show when={perfPins().length}>
-          <text fg={text().muted}>运行性能 · 近7天</text>
-          <For each={perfPins()}>
-            {(row) => (
-              <box flexDirection="column">
-                <text fg={text().base}>
-                  <b>{row.name}</b>
-                </text>
-                <text fg={text().base}>{`${row.harness} · ${row.displayScore} 分`}</text>
-              </box>
-            )}
-          </For>
-        </Show>
-        <Show when={performanceFailed() || archiveFailed()}>
-          <text fg={text().feedback.error.base}>
-            {[performanceFailed() ? "性能" : "", archiveFailed() ? "历史" : ""].filter(Boolean).join("、")}
-            刷新失败
-          </text>
-        </Show>
-        <text
-          fg={action()}
-        >{`智力 ${board().four.length} · 性能 ${performance().rows.length} · 历史 ${archive().rows.length} ›`}</text>
       </box>
     );
   }
