@@ -6,24 +6,27 @@ import typescriptPreset from "@babel/preset-typescript";
 import solidPreset from "babel-preset-solid";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const sourcePath = path.join(__dirname, "src", "tui.tsx");
-const outPath = path.join(__dirname, "dist", "tui.js");
-
-const source = await fs.readFile(sourcePath, "utf8");
-const transformed = await babel.transformAsync(source, {
-  filename: sourcePath,
-  configFile: false,
-  babelrc: false,
-  presets: [
-    [solidPreset, { moduleName: "@opentui/solid", generate: "universal" }],
-    [typescriptPreset],
-  ],
-});
-
-if (!transformed?.code) {
-  throw new Error("Babel transform returned empty output");
+for (const filename of ["benchmark.ts", "tui.tsx"]) {
+  await build(filename);
 }
 
-await fs.mkdir(path.dirname(outPath), { recursive: true });
-await fs.writeFile(outPath, `${transformed.code}\n`);
-console.log(`built ${path.relative(__dirname, outPath)}`);
+async function build(filename) {
+  const sourcePath = path.join(__dirname, "src", filename);
+  const outPath = path.join(__dirname, "dist", filename.replace(/\.tsx?$/, ".js"));
+
+  const source = await fs.readFile(sourcePath, "utf8");
+  const transformed = await babel.transformAsync(source, {
+    filename: sourcePath,
+    configFile: false,
+    babelrc: false,
+    presets: [[solidPreset, { moduleName: "@opentui/solid", generate: "universal" }], [typescriptPreset]],
+  });
+
+  if (!transformed?.code) {
+    throw new Error("Babel transform returned empty output");
+  }
+
+  await fs.mkdir(path.dirname(outPath), { recursive: true });
+  await fs.writeFile(outPath, `${transformed.code}\n`);
+  console.log(`built ${path.relative(__dirname, outPath)}`);
+}

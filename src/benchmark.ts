@@ -1,0 +1,132 @@
+export type Row = {
+  key: string;
+  model: string;
+  name: string;
+  effort: string;
+  score: number;
+  displayScore: string;
+  minutes?: number;
+  cost?: number;
+  preferred: boolean;
+};
+
+export type Board = { round: string; four: Row[]; five: Row[] };
+export type Settings = { pins: string[]; discovered: string[]; latest: number };
+
+function metric(value: unknown) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function label(value: unknown) {
+  return typeof value === "string" ? value.replace(/[\x00-\x1f\x7f-\x9f]/g, "").trim() : "";
+}
+
+export function parseBoard(html: string): Board {
+  const payload = (name: string) => {
+    const match = html.match(
+      new RegExp(`<script\\b[^>]*\\bdata-${name}-payload\\b[^>]*>([\\s\\S]*?)</script>`, "i"),
+    );
+    return match && JSON.parse(match[1]);
+  };
+  const data = payload("mtr");
+  if (data?.protocol !== "codex-four-weighted-150-v2" || !Array.isArray(data.rows) || !data.round_id) {
+    throw new Error("无法识别四题榜");
+  }
+  const names = payload("two-task")?.model_names ?? {};
+  const preferred = new Set(data.full_cohort_frontiers?.composite ?? []);
+  const four: Row[] = [];
+  for (const item of data.rows) {
+    const model = label(item?.model),
+      effort = label(item?.effort);
+    const score = metric(item?.score150);
+    if (!model || !effort || score === undefined || score > 150) continue;
+    const metrics = item.chart_metrics;
+    four.push({
+      key: `${model}:${effort}`,
+      model,
+      effort,
+      name: label(names[model]) || model,
+      score,
+      displayScore: /^\d{1,3}\.\d{2}$/.test(item.score150_display) ? item.score150_display : score.toFixed(2),
+      minutes: metric(metrics?.end_to_end_minutes_per_task),
+      cost: metric(metrics?.api_equivalent_usd_per_task),
+      preferred: preferred.has(item.id),
+    });
+  }
+  if (!four.length) throw new Error("四题榜为空");
+
+  // The official five-task table publishes totals and a different score weighting.
+  const panel = html.split('data-cir-panel="total"')[1]?.split("</table>")[0] ?? "";
+  const five: Row[] = [];
+  for (const cell of panel.matchAll(/data-cir-setting="([^"]+)"[^>]*>([\s\S]*?)<\/button>/g)) {
+    const match = cell[2].match(/class="cir-sr">([^<]+?) · ([\d.]+) · ([\d.]+)刀 · ([\d.]+)分钟</);
+    const sep = cell[1].lastIndexOf(":");
+    if (!match || sep < 1) continue;
+    const model = label(cell[1].slice(0, sep)),
+      effort = label(cell[1].slice(sep + 1));
+    const score = metric(Number(match[2]));
+    if (!effort || score === undefined || score > 150) continue;
+    five.push({
+      model,
+      effort,
+      key: `${model}:${effort}`,
+      name: label(names[model]) || model,
+      score,
+      displayScore: score.toFixed(2),
+      cost: metric(Number(match[3])),
+      minutes: metric(Number(match[4])),
+      preferred: false,
+    });
+  }
+  return { round: label(data.round_id), four, five };
+}
+
+export function discover(rows: Row[], previous: string[]) {
+  const added = [...new Set(rows.map((r) => r.model))].filter((model) => !previous.includes(model));
+  return [...added, ...previous];
+}
+
+export function sidebar(rows: Row[], settings: Settings) {
+  const byKey = new Map(rows.map((row) => [row.key, row]));
+  const pinned = settings.pins.flatMap((key) => byKey.get(key) ?? []);
+  const latest: Row[] = [];
+  for (const model of settings.discovered) {
+    if (latest.length >= settings.latest) break;
+    if (pinned.some((r) => r.model === model)) continue;
+    const candidates = rows.filter((r) => r.model === model);
+    const row = candidates.find((r) => r.effort === "medium") ?? candidates[0];
+    if (row) latest.push(row);
+  }
+  return { pinned, latest };
+}
+
+export const columns = ["智商", "分钟", "美元", "性价比", "模型", "强度"];
+const efforts = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
+export function compare(a: Row, b: Row, column: number, reverse: boolean) {
+  const direction = reverse ? -1 : 1;
+  if (column === 1 || column === 2) {
+    const field = column === 1 ? "minutes" : "cost";
+    const x = a[field],
+      y = b[field];
+    if (x === undefined || y === undefined) return Number(x === undefined) - Number(y === undefined);
+    return direction * (x - y);
+  }
+  if (column === 3 && a.preferred !== b.preferred)
+    return direction * (Number(b.preferred) - Number(a.preferred));
+  if (column === 4) return direction * a.name.localeCompare(b.name, "en", { numeric: true });
+  if (column === 5)
+    return (
+      direction * (efforts.indexOf(a.effort) - efforts.indexOf(b.effort) || a.effort.localeCompare(b.effort))
+    );
+  return direction * (b.score - a.score);
+}
+
+export function numeric(value: number | undefined, digits: number) {
+  if (value === undefined) return "—";
+  if (value > 0 && value < 10 ** -digits) return `<${(10 ** -digits).toFixed(digits)}`;
+  return value.toFixed(digits);
+}
+
+export function compact(row: Row) {
+  return `${row.effort.padEnd(10)} ${row.score.toFixed(1).padStart(5)} ${numeric(row.minutes, 1).padStart(5)} ${numeric(row.cost, 2).padStart(5)}`;
+}

@@ -1,82 +1,68 @@
-import { describe, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
+import { compact, compare, discover, numeric, parseBoard, sidebar } from "./benchmark";
 
-import { extractTrendTable, formatDuration, latestTimestamp, shortModel } from "./tui";
+const data = {
+  protocol: "codex-four-weighted-150-v2",
+  round_id: "round-20261221",
+  full_cohort_frontiers: { composite: ["a"] },
+  rows: [
+    {
+      id: "a",
+      model: "astra",
+      effort: "medium",
+      score150: 125.54,
+      chart_metrics: { end_to_end_minutes_per_task: 3.248, api_equivalent_usd_per_task: 0.3378585 },
+    },
+    {
+      id: "b",
+      model: "astra",
+      effort: "persistent",
+      score150: 126.83,
+      chart_metrics: { end_to_end_minutes_per_task: 27.42, api_equivalent_usd_per_task: 5.3212 },
+    },
+    {
+      id: "c",
+      model: "future",
+      effort: "new",
+      score150: 110,
+      chart_metrics: { api_equivalent_usd_per_task: null },
+    },
+  ],
+};
+const html = `<script data-mtr-payload>${JSON.stringify(data)}</script>
+<script data-two-task-payload>{"model_names":{"astra":"GPT-6.3 Astra"}}</script>
+<div data-cir-panel="total"><button data-cir-setting="astra:medium"><span class="cir-sr">Astra MEDIUM · 137.07 · 1.92刀 · 17.14分钟</span></button></table>`;
+const { four, five } = parseBoard(html);
 
-describe("extractTrendTable", () => {
-  test("keeps the latest point per model|effort and derives duration", () => {
-    const table = extractTrendTable({
-      batches: [
-        {
-          points: [
-            {
-              model: "gpt-6.1-sol",
-              effort: "max",
-              score: 104.9,
-              started_at: "2026-11-17T10:00:00Z",
-              completed_at: "2026-11-17T11:30:00Z",
-            },
-          ],
-        },
-        {
-          points: [
-            {
-              model: "gpt-6.1-sol",
-              effort: "max",
-              score: 105.594,
-              started_at: "2026-11-18T14:00:00Z",
-              completed_at: "2026-11-18T15:00:00Z",
-            },
-            {
-              model: "gpt-6.2-astra",
-              effort: "ultra",
-              score: 148.837,
-              started_at: "2026-11-18T20:00:00Z",
-              completed_at: "2026-11-18T20:35:26Z",
-            },
-            { model: "gpt-6.2-sol", effort: "low" },
-          ],
-        },
-      ],
-    });
-    expect(table["gpt-6.1-sol|max"]).toEqual({
-      iq: 105.6,
-      avgCost: 0,
-      avgMinutes: 60,
-      latestGradedAt: "2026-11-18T15:00:00Z",
-    });
-    expect(table["gpt-6.2-astra|ultra"]).toEqual({
-      iq: 148.8,
-      avgCost: 0,
-      avgMinutes: 35 + 26 / 60,
-      latestGradedAt: "2026-11-18T20:35:26Z",
-    });
-    expect(table["gpt-6.2-sol|low"]).toBeUndefined();
+test("keeps the official totals separate from per-task economics", () => {
+  expect(four[0]).toMatchObject({
+    name: "GPT-6.3 Astra",
+    score: 125.54,
+    cost: 0.3378585,
+    minutes: 3.248,
+    preferred: true,
   });
-
-  test("skips points without a numeric score and tolerates missing batches", () => {
-    expect(extractTrendTable({ batches: [{ points: [{ model: "gpt-6.1-sol", effort: "low" }] }] })).toEqual({});
-    expect(extractTrendTable({ batches: [] })).toEqual({});
-    expect(extractTrendTable({})).toEqual({});
-    expect(extractTrendTable(undefined)).toEqual({});
-  });
+  expect(five[0]).toMatchObject({ score: 137.07, cost: 1.92, minutes: 17.14, preferred: false });
+  expect(four[2].effort).toBe("new");
 });
-
-test("selects the latest grade timestamp across displayed combinations", () => {
-  expect(latestTimestamp([
-    { iq: 100, avgCost: 1, avgMinutes: 10, latestGradedAt: "2026-10-13T13:04:56Z" },
-    { iq: 90, avgCost: 2, avgMinutes: 20, latestGradedAt: "2026-10-13T19:26:01Z" },
-    { iq: 80, avgCost: 3, avgMinutes: 30 },
-  ])).toBe("2026-10-13T19:26:01Z");
+test("invalid source cannot replace a working board", () => {
+  expect(() => parseBoard("")).toThrow();
+  expect(() => parseBoard(html.replace("weighted-150-v2", "unknown"))).toThrow();
 });
-
-test("formats average run duration compactly", () => {
-  expect(formatDuration(13.175)).toBe("13.2m");
-  expect(formatDuration(75)).toBe("1.3h");
-  expect(formatDuration(0)).toBe("—");
+test("new models precede previous discoveries; pins preserve order and exclude duplicate suggestions", () => {
+  const discovered = discover(four, ["astra"]);
+  expect(discovered).toEqual(["future", "astra"]);
+  const settings = { pins: ["astra:persistent", "astra:medium"], latest: 2, discovered };
+  expect(sidebar(four, settings)).toEqual({ pinned: [four[1], four[0]], latest: [four[2]] });
+  expect(sidebar(four, { ...settings, latest: 0 }).latest).toEqual([]);
 });
-
-test("keeps the generation in compact model labels", () => {
-  expect(shortModel("gpt-6-sol")).toBe("6-sol");
-  expect(shortModel("gpt-5.6-sol")).toBe("5.6-sol");
-  expect(shortModel("gpt-5.6-luna")).toBe("5.6-luna");
+test("missing costs sort last in both directions and never appear free", () => {
+  expect(numeric(four[2].cost, 2)).toBe("—");
+  expect(numeric(0.003, 2)).toBe("<0.01");
+  for (const reverse of [true, false])
+    expect([...four].sort((a, b) => compare(a, b, 2, reverse)).at(-1)).toBe(four[2]);
+});
+test("compact columns fit the sidebar including persistent", () => {
+  expect(compact(four[1])).toBe("persistent 126.8  27.4  5.32");
+  expect(compact(four[0]).length).toBe(28);
 });
