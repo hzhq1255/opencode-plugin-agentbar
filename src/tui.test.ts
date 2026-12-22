@@ -1,5 +1,52 @@
 import { expect, test } from "bun:test";
-import { compact, compare, discover, matchesModel, numeric, parseArchive, parseBoard, sidebar } from "./benchmark";
+import {
+  compact,
+  compare,
+  discover,
+  matchesModel,
+  numeric,
+  parseArchive,
+  parseBoard,
+  parsePerformance,
+  sidebar,
+} from "./benchmark";
+
+test("performance uses per-harness scores and request thresholds", () => {
+  const part = (source: string, n: number, score: number | null) => ({
+    source,
+    stats: { n },
+    pooled: { score },
+  });
+  const data = {
+    contract: "deng-perf-score/1",
+    scope: "codex-cc-native-models-v3",
+    period: "7d",
+    referenceScore: 1000,
+    enabled: true,
+    asOf: "2026-12-22T07:33:00Z",
+    models: [
+      {
+        id: "deepseek-flash",
+        bySource: [
+          part("codex", 1000, 1642.2),
+          part("claudeCode", 2000, 2255.9),
+          part("other", 999, 3000),
+          part("missing", 1000, null),
+        ],
+      },
+    ],
+  };
+  const { rows } = parsePerformance(data);
+  expect(rows.map((r) => [r.harness, r.displayScore, r.requests])).toEqual([
+    ["Codex", "1642", 1000],
+    ["Claude Code", "2256", 2000],
+  ]);
+  expect(rows.filter((r) => matchesModel(r, "deepseek claude code"))).toEqual([rows[1]]);
+  expect(sidebar(rows, { pins: [rows[1].key], latest: 0, discovered: [] }).pinned).toEqual([rows[1]]);
+  expect(compare(rows[0], rows[1], 7, false)).toBeGreaterThan(0);
+  expect(() => parsePerformance({ ...data, enabled: false })).toThrow();
+  expect(() => parsePerformance({ ...data, period: "24h" })).toThrow();
+});
 
 test("archive pins are isolated by source and harness", () => {
   const point = { model: "claude-opus-5-5", effort: "medium", iq: 135, average_minutes: 3 };

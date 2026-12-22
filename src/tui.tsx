@@ -14,6 +14,8 @@ import {
   numeric,
   parseBoard,
   parseArchive,
+  parsePerformance,
+  performanceUrl,
   sidebar,
   type Board,
   type Row,
@@ -22,12 +24,15 @@ import {
 
 function refreshInterval() {
   const dir = process.env.OPENCODE_CONFIG_DIR || join(homedir(), ".config", "opencode");
-  try {
-    const { refreshInterval } = JSON.parse(readFileSync(join(dir, "codexbar.json"), "utf8"));
-    if (Number.isFinite(refreshInterval) && refreshInterval > 0) return refreshInterval * 1000;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT")
-      console.warn("CodexBar: 无法读取刷新间隔，使用 300 秒");
+  for (const file of ["agentbar.json", "codexbar.json"]) {
+    try {
+      const { refreshInterval } = JSON.parse(readFileSync(join(dir, file), "utf8"));
+      if (Number.isFinite(refreshInterval) && refreshInterval > 0) return refreshInterval * 1000;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+    }
+    console.warn(`AgentBar: ${file} 无法读取刷新间隔，使用 300 秒`);
+    break;
   }
   return 300000;
 }
@@ -46,56 +51,67 @@ function setup(ctx: Plugin.Context) {
   const action = () => text().action.primary.base;
   const save = (change: (draft: Settings) => void) =>
     update(change).catch(() => {
-      ctx.ui.toast.show({ message: "CodexBar 设置保存失败", variant: "error" });
+      ctx.ui.toast.show({ message: "AgentBar 设置保存失败", variant: "error" });
     });
-  let archiveRequest: AbortController | undefined;
-  async function loadArchive() {
-    if (archiveRequest) return;
-    archiveRequest = new AbortController();
-    const timer = setTimeout(() => archiveRequest?.abort(), 20000);
+  const [performance, setPerformance] = createSignal({ date: "", rows: [] as Row[] });
+  const [performanceFailed, setPerformanceFailed] = createSignal(false);
+  const perfPins = createMemo(() => sidebar(performance().rows, settings).pinned);
+  const requests = new Map<string, AbortController>();
+  async function loadSource(
+    url: string,
+    consume: (response: Response) => Promise<void>,
+    failure: (value: boolean) => void,
+  ) {
+    if (requests.has(url)) return;
+    const controller = new AbortController();
+    requests.set(url, controller);
+    const timer = setTimeout(() => controller.abort(), 20000);
     try {
-      const result = await fetch("https://codexradar.com/data/intelligence-efficiency.json", {
-        signal: archiveRequest.signal,
-      });
+      const result = await fetch(url, { signal: controller.signal });
       if (!result.ok) throw new Error(String(result.status));
-      setArchive(parseArchive(await result.json()));
-      setArchiveFailed(false);
+      await consume(result);
+      failure(false);
     } catch {
-      setArchiveFailed(true);
+      failure(true);
     } finally {
       clearTimeout(timer);
-      archiveRequest = undefined;
+      requests.delete(url);
     }
   }
-  let request: AbortController | undefined;
-  async function load() {
-    if (request) return;
-    void loadArchive();
-    request = new AbortController();
-    const timer = setTimeout(() => request?.abort(), 20000);
-    try {
-      const response = await fetch("https://codexradar.com/", { signal: request.signal });
-      if (!response.ok) throw new Error(String(response.status));
-      const next = parseBoard(await response.text());
-      setBoard(next);
-      setFailed(false);
-      if (next.four.some((r) => !settings.discovered.includes(r.model))) {
-        await save((draft) => {
-          draft.discovered = discover(next.four, draft.discovered);
-        });
-      }
-    } catch {
-      setFailed(true);
-    } finally {
-      clearTimeout(timer);
-      request = undefined;
-    }
+  function load() {
+    void loadSource(
+      performanceUrl,
+      async (response) => {
+        setPerformance(parsePerformance(await response.json()));
+      },
+      setPerformanceFailed,
+    );
+    void loadSource(
+      "https://codexradar.com/data/intelligence-efficiency.json",
+      async (response) => {
+        setArchive(parseArchive(await response.json()));
+      },
+      setArchiveFailed,
+    );
+    void loadSource(
+      "https://codexradar.com/",
+      async (response) => {
+        const next = parseBoard(await response.text());
+        setBoard(next);
+        if (next.four.some((r) => !settings.discovered.includes(r.model))) {
+          await save((draft) => {
+            draft.discovered = discover(next.four, draft.discovered);
+          });
+        }
+      },
+      setFailed,
+    );
   }
   const status = () => (failed() ? "刷新失败" : "加载中…");
   const date = () => board().round.replace(/^.*(\d{4})(\d{2})(\d{2})$/, "$2/$3");
   const tabs = ["全部", "固定", "最新", "性价比优选"];
 
-  type Source = "four" | "five" | "archive";
+  type Source = "four" | "five" | "archive" | "performance";
   function open() {
     dialog.show(() => <Ranking />);
     dialog.set({ size: "xlarge", centered: true });
@@ -117,12 +133,35 @@ function setup(ctx: Plugin.Context) {
         .split(/\s+/)
         .every((part) => value.toLowerCase().includes(part));
     const historical = () => source() === "archive";
-    const all = () => (historical() ? archive().rows : source() === "five" ? board().five : board().four);
+    const perf = () => source() === "performance";
+    const all = () =>
+      perf()
+        ? performance().rows
+        : historical()
+          ? archive().rows
+          : source() === "five"
+            ? board().five
+            : board().four;
+    const [harness, setHarness] = createSignal("");
+    const harnesses = createMemo(() => [
+      "",
+      ...new Set(all().flatMap((r) => (r.harness ? [r.harness] : []))),
+    ]);
+    const fields = () =>
+      perf()
+        ? [4, 6, 0, 7]
+        : historical()
+          ? [4, 6, 5, 0, 1, 2]
+          : source() === "four"
+            ? [4, 5, 0, 1, 2, 3]
+            : [4, 5, 0, 1, 2];
     const sections = createMemo(() => sidebar(all(), settings));
     const sources = () =>
-      (["four", "five", "archive"] as Source[]).filter((s) => s !== "five" || board().five.length);
-    const groups = () => historical() ? [0, 1] : source() === "five" ? [0, 2, 1] : [0, 2, 1, 3];
-    const error = () => (historical() ? archiveFailed() : failed());
+      (["four", "five", "performance", "archive"] as Source[]).filter(
+        (s) => s !== "five" || board().five.length,
+      );
+    const groups = () => (historical() || perf() ? [0, 1] : source() === "five" ? [0, 2, 1] : [0, 2, 1, 3]);
+    const error = () => (perf() ? performanceFailed() : historical() ? archiveFailed() : failed());
     const [column, setColumn] = createSignal(0);
     const [reverse, setReverse] = createSignal(false);
     const [index, setIndex] = createSignal(0);
@@ -130,12 +169,13 @@ function setup(ctx: Plugin.Context) {
     let previous = 0;
     const rows = createMemo(() => {
       if (detail()) return all().filter((r) => r.model === detail());
-      if (tab() === 1) return sections().pinned.filter((r) => matchesModel(r, query()));
+      const match = (r: Row) => (!harness() || harness() === r.harness) && matchesModel(r, query());
+      if (tab() === 1) return sections().pinned.filter(match);
       if (tab() === 2)
         return sections().latest.flatMap(({ model }) =>
           all().filter((r) => r.model === model && matchesModel(r, query())),
         );
-      const filtered = all().filter((r) => matchesModel(r, query()));
+      const filtered = all().filter(match);
       return filtered
         .filter((r) => tab() !== 3 || r.preferred)
         .sort((a, b) => compare(a, b, column(), reverse()));
@@ -185,6 +225,9 @@ function setup(ctx: Plugin.Context) {
       setIndex(rows().indexOf(row));
     }
     function selectSource(next: Source) {
+      setHarness("");
+      setEditing(false);
+      setQuery("");
       setSource(next);
       setDetail("");
       setTab(0);
@@ -204,9 +247,8 @@ function setup(ctx: Plugin.Context) {
       setTab(0);
       setIndex(0);
       setReverse(false);
-      let next = (column() + step + columns.length) % columns.length;
-      if (source() !== "four" && next === 3) next += step;
-      setColumn(next);
+      const order = [...fields()].sort((a, b) => a - b);
+      setColumn(order[(order.indexOf(column()) + step + order.length) % order.length]);
     }
     function switchTab() {
       setDetail("");
@@ -258,6 +300,12 @@ function setup(ctx: Plugin.Context) {
       return: () => inspect(),
       escape: () => (preferences() ? setPreferences(false) : back()),
       tab: switchTab,
+      h: () => {
+        if (!detail()) {
+          setHarness(harnesses()[(harnesses().indexOf(harness()) + 1) % harnesses().length]);
+          setIndex(0);
+        }
+      },
       s: () => {
         setReverse(!reverse());
         setIndex(0);
@@ -305,11 +353,20 @@ function setup(ctx: Plugin.Context) {
         },
       })),
     }));
-    const order = () => `${columns[column()]}${(column() === 0 || column() === 3) !== reverse() ? "↓" : "↑"}`;
+    const order = () => ([0, 3, 7].includes(column()) !== reverse() ? "↓" : "↑");
     const title = () => (detail() ? current()?.name : "");
-    const labels = { four: "四题 · 每题均值", five: "五题 · 合计", archive: "多厂商 · 历史" };
+    const labels = {
+      four: "智力四题 · 每题均值",
+      five: "智力五题 · 合计",
+      performance: "运行性能",
+      archive: "多厂商 · 历史",
+    };
     const basis = () =>
-      historical() ? `${archive().date} · 历史均值` : source() === "five" ? "五题总分" : date();
+      perf()
+        ? `AgentSpeed · 近7天 · ${performance().date}`
+        : historical()
+          ? `${archive().date} · 历史均值`
+          : `${source() === "five" ? "五题总分" : date()} · Harness 未披露`;
     function Option(p: { label: string; active: boolean; run: () => void }) {
       return (
         <box
@@ -339,7 +396,14 @@ function setup(ctx: Plugin.Context) {
       );
     }
     function Filter() {
-      const placeholder = () => (help() ? "搜索命令或按键" : "搜索模型或强度");
+      const placeholder = () =>
+        help()
+          ? "搜索命令或按键"
+          : perf()
+            ? "搜索模型或 Harness"
+            : historical()
+              ? "搜索模型、Harness 或强度"
+              : "搜索模型或强度";
       return (
         <box flexDirection="row" gap={1}>
           <text fg={text().feedback.info.base}>/</text>
@@ -374,7 +438,12 @@ function setup(ctx: Plugin.Context) {
         </box>
       );
     }
-    const keyNames: Record<string, string> = { return: "enter", escape: "esc", pageup: "pgup", pagedown: "pgdn" };
+    const keyNames: Record<string, string> = {
+      return: "enter",
+      escape: "esc",
+      pageup: "pgup",
+      pagedown: "pgdn",
+    };
     const helpRows = createMemo(() => {
       const items: { name: string; keys: string[] }[] = [];
       function group(title: string, entries: [string, string[]][]) {
@@ -393,7 +462,8 @@ function setup(ctx: Plugin.Context) {
         ["返回", ["escape", "?"]],
       ]);
       group("搜索与排序", [
-        ["搜索模型或强度", ["/"]],
+        ["搜索模型、Harness 或强度", ["/"]],
+        ["切换 Harness（性能与历史榜）", ["h"]],
         ["切换排序列", ["left", "right"]],
         ["反转排序", ["s"]],
       ]);
@@ -421,7 +491,7 @@ function setup(ctx: Plugin.Context) {
         <box flexDirection="column" onMouseScroll={(e) => slide(e.scroll.direction === "up" ? -3 : 3)}>
           <box flexDirection="row" justifyContent="space-between">
             <text fg={text().base}>
-              <b>CodexBar · 快捷键</b>
+              <b>AgentBar · 快捷键</b>
             </text>
             <Button label="esc 返回" run={toggleHelp} />
           </box>
@@ -529,7 +599,7 @@ function setup(ctx: Plugin.Context) {
               />
               <Show when={current()}>
                 <Show when={!detail()}>
-                  <Command icon="↵" label="对比强度" run={actions.return} />
+                  <Command icon="↵" label={perf() ? "对比工具" : "对比强度"} run={actions.return} />
                 </Show>
                 <Command
                   icon={settings.pins.includes(current()?.key) ? "☑" : "☐"}
@@ -575,9 +645,9 @@ function setup(ctx: Plugin.Context) {
           <box flexDirection="row" justifyContent="space-between" flexWrap="wrap">
             <text fg={text().base}>
               <b>
-                CodexBar · {basis()} {title()}
+                AgentBar · {basis()} {title()}
               </b>
-              {`   ${rows().length} 档`}
+              {`   ${rows().length} ${perf() ? "组" : "档"}`}
               {error() ? " 刷新失败" : ""}
             </text>
             <box flexDirection="row" gap={2}>
@@ -617,7 +687,7 @@ function setup(ctx: Plugin.Context) {
                   <Option
                     label={
                       id === 1
-                        ? `${tabs[id]} ${sections().pinned.length} 档`
+                        ? `${tabs[id]} ${sections().pinned.length} ${perf() ? "组" : "档"}`
                         : id === 2
                           ? `${tabs[id]} ${sections().latest.length} 个`
                           : tabs[id]
@@ -631,26 +701,52 @@ function setup(ctx: Plugin.Context) {
                 )}
               </For>
             </box>
+            <Show when={harnesses().length > 1}>
+              <box flexDirection="row" gap={2} flexWrap="wrap">
+                <text fg={text().muted}>Harness</text>
+                <For each={harnesses()}>
+                  {(h) => (
+                    <Option
+                      label={h || "全部"}
+                      active={harness() === h}
+                      run={() => {
+                        setHarness(h);
+                        setIndex(0);
+                      }}
+                    />
+                  )}
+                </For>
+              </box>
+            </Show>
             <Filter />
+          </Show>
+          <Show when={perf()}>
+            <text fg={text().muted}>性能参考值 1000 · 各强度合计 · 有效请求 ≥ 1,000</text>
           </Show>
           <box flexDirection="row">
             <text fg={text().muted}>{" 固定 "}</text>
-            <For each={source() === "four" ? [4, 5, 0, 1, 2, 3] : [4, 5, 0, 1, 2]}>
-              {(col, i) => (
+            <For each={fields()}>
+              {(col) => (
                 <box
-                  width={[23, 11, 11, 8, 11, 9][i()]}
+                  width={[11, 8, 11, 9, 23, 11, 14, 14][col]}
                   onMouseUp={(e) => {
                     if (e.button === MouseButton.LEFT) sortBy(col);
                   }}
                 >
                   <text fg={text().muted}>
-                    {col === 0
-                      ? "智商/150"
-                      : col === 2
-                        ? historical()
-                          ? "参考美元"
-                          : "API 美元"
-                        : columns[col]}
+                    {col === 6
+                      ? "Harness"
+                      : col === 7
+                        ? "有效请求"
+                        : col === 0 && perf()
+                          ? "性能分"
+                          : col === 0
+                            ? "智商/150"
+                            : col === 2
+                              ? historical()
+                                ? "参考美元"
+                                : "API 美元"
+                              : columns[col]}
                     {!detail() && tab() === 0 && column() === col ? order().slice(-1) : ""}
                   </text>
                 </box>
@@ -660,7 +756,15 @@ function setup(ctx: Plugin.Context) {
           <For
             each={rows().slice(offset(), offset() + page)}
             fallback={
-              <text fg={text().base}>{all().length ? "暂无匹配档位" : error() ? "刷新失败" : "加载中…"}</text>
+              <text fg={text().base}>
+                {all().length
+                  ? "暂无匹配记录"
+                  : error()
+                    ? "刷新失败"
+                    : perf() && performance().date
+                      ? "暂无达标记录"
+                      : "加载中…"}
+              </text>
             }
           >
             {(row) => (
@@ -687,7 +791,7 @@ function setup(ctx: Plugin.Context) {
                 >
                   <text
                     fg={current() === row ? action() : text().base}
-                  >{`${(row.name.length > 22 ? row.name.slice(0, 21) + "…" : row.name).padEnd(22)} ${row.effort.padEnd(10)} ${row.displayScore.padStart(8)}   ${numeric(row.minutes, 2).padStart(7)} ${numeric(row.cost, 3).padStart(8)}`}</text>
+                  >{`${(row.name.length > 22 ? row.name.slice(0, 21) + "…" : row.name).padEnd(22)} ${row.harness ? row.harness.padEnd(14) : ""}${perf() ? `${row.displayScore.padStart(6)}     ${row.requests?.toLocaleString("en-US")}` : `${row.effort.padEnd(10)} ${row.displayScore.padStart(8)}   ${numeric(row.minutes, 2).padStart(7)} ${numeric(row.cost, 3).padStart(8)}`}`}</text>
                 </box>
                 <Show when={row.preferred}>
                   <text fg={text().feedback.success.base}>{"   优选"}</text>
@@ -712,6 +816,7 @@ function setup(ctx: Plugin.Context) {
             <Show when={props.rows[i() - 1]?.model !== row.model}>
               <text fg={text().base}>
                 <b>{row.name}</b>
+                {row.harness ? ` · ${row.harness}` : ""}
               </text>
             </Show>
             <text fg={row.preferred ? text().feedback.success.base : text().base}>{compact(row)}</text>
@@ -736,7 +841,7 @@ function setup(ctx: Plugin.Context) {
       >
         <box flexDirection="row">
           <text fg={text().base}>
-            <b>CodexBar</b>
+            <b>AgentBar</b>
           </text>
           <text fg={text().muted}>{`    四题   ${date()}`}</text>
         </box>
@@ -765,7 +870,28 @@ function setup(ctx: Plugin.Context) {
           </Show>
           <Group rows={archivedPins()} />
         </Show>
-        <text fg={action()}>{`四题 ${board().four.length} 档 · 多厂商历史 ${archive().rows.length} ›`}</text>
+        <Show when={perfPins().length}>
+          <text fg={text().muted}>运行性能 · 近7天</text>
+          <For each={perfPins()}>
+            {(row) => (
+              <box flexDirection="column">
+                <text fg={text().base}>
+                  <b>{row.name}</b>
+                </text>
+                <text fg={text().base}>{`${row.harness} · ${row.displayScore} 分`}</text>
+              </box>
+            )}
+          </For>
+        </Show>
+        <Show when={performanceFailed() || archiveFailed()}>
+          <text fg={text().feedback.error.base}>
+            {[performanceFailed() ? "性能" : "", archiveFailed() ? "历史" : ""].filter(Boolean).join("、")}
+            刷新失败
+          </text>
+        </Show>
+        <text
+          fg={action()}
+        >{`智力 ${board().four.length} · 性能 ${performance().rows.length} · 历史 ${archive().rows.length} ›`}</text>
       </box>
     );
   }
@@ -774,9 +900,9 @@ function setup(ctx: Plugin.Context) {
     commands: [
       {
         id: "codexbar.open",
-        title: "CodexBar 模型跑分",
+        title: "AgentBar 模型评测",
         palette: true,
-        slash: { name: "codexbar" },
+        slash: { name: "agentbar", aliases: ["codexbar"] },
         run: () => open(),
       },
     ],
@@ -786,10 +912,10 @@ function setup(ctx: Plugin.Context) {
   const interval = setInterval(load, refreshInterval());
   return () => {
     clearInterval(interval);
-    request?.abort();
-    archiveRequest?.abort();
+    for (const request of requests.values()) request.abort();
     dispose();
   };
 }
 
+// OpenCode namespaces existing sidebar preferences by this ID.
 export default Plugin.define({ id: "omo-codexbar", setup });

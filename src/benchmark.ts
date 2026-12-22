@@ -8,6 +8,8 @@ export type Row = {
   minutes?: number;
   cost?: number;
   preferred: boolean;
+  harness?: string;
+  requests?: number;
 };
 
 export type Board = { round: string; four: Row[]; five: Row[] };
@@ -21,7 +23,7 @@ function label(value: unknown) {
   return typeof value === "string" ? value.replace(/[\x00-\x1f\x7f-\x9f]/g, "").trim() : "";
 }
 
-function archiveName(model: string) {
+function modelName(model: string) {
   const brands: Record<string, string> = {
     gpt: "GPT",
     glm: "GLM",
@@ -33,7 +35,8 @@ function archiveName(model: string) {
     .replace(/^claude-(opus|sonnet)-(\d+)-(\d+)$/, "claude-$1-$2.$3")
     .split("-")
     .map((word) => brands[word] ?? word.charAt(0).toUpperCase() + word.slice(1))
-    .join(" ");
+    .join(" ")
+    .replace(/^GPT (\d)/, "GPT-$1");
 }
 
 export function parseArchive(data: { source_updated_at?: string; points?: Record<string, unknown>[] }) {
@@ -51,7 +54,8 @@ export function parseArchive(data: { source_updated_at?: string; points?: Record
     rows.push({
       model,
       key: `${model}:${effort}`,
-      name: archiveName(id),
+      name: modelName(id),
+      harness: harnessName(harness),
       effort,
       score,
       displayScore: score.toFixed(2),
@@ -62,6 +66,66 @@ export function parseArchive(data: { source_updated_at?: string; points?: Record
   }
   if (!rows.length) throw new Error("历史榜为空");
   return { date, rows };
+}
+
+function harnessName(id: string) {
+  const names: Record<string, string> = {
+    codex: "Codex",
+    claudeCode: "Claude Code",
+    opencode: "OpenCode",
+    dsh: "DSH",
+  };
+  return names[id] ?? id;
+}
+
+export const performanceUrl =
+  "https://speed-api.codexradar.com/api/agent-speed/public/perf-scores?source=all&period=7d&scope=codex-cc-native-models-v3";
+
+export function parsePerformance(data: {
+  contract: string;
+  scope: string;
+  period: string;
+  referenceScore: number;
+  enabled: boolean;
+  asOf: string;
+  models: {
+    id: string;
+    bySource: { source: string; stats?: { n: number }; pooled?: { score: number | null } }[];
+  }[];
+}) {
+  if (
+    data?.contract !== "deng-perf-score/1" ||
+    data.scope !== "codex-cc-native-models-v3" ||
+    data.period !== "7d" ||
+    data.referenceScore !== 1000 ||
+    data.enabled !== true ||
+    !Number.isFinite(Date.parse(data.asOf)) ||
+    !Array.isArray(data.models)
+  )
+    throw new Error("AgentSpeed 数据不可用");
+  const rows: Row[] = [];
+  for (const model of data.models) {
+    const id = label(model.id);
+    if (!id || !Array.isArray(model.bySource)) throw new Error("AgentSpeed 模型格式异常");
+    for (const part of model.bySource) {
+      const source = label(part.source),
+        requests = metric(part.stats?.n),
+        score = metric(part.pooled?.score);
+      if (!source || requests === undefined || requests < 1000 || score === undefined) continue;
+      rows.push({
+        key: `performance:${source}:${id}`,
+        model: id,
+        name: modelName(id),
+        harness: harnessName(source),
+        effort: "",
+        requests,
+        score,
+        displayScore: score.toFixed(0),
+        preferred: false,
+      });
+    }
+  }
+  return { date: new Date(data.asOf).toISOString().slice(0, 16).replace("T", " ") + " UTC", rows };
 }
 
 export function parseBoard(html: string): Board {
@@ -146,13 +210,17 @@ export function sidebar(rows: Row[], settings: Settings) {
 export const columns = ["智商", "分钟", "美元", "性价比", "模型", "强度"];
 const efforts = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
 export function matchesModel(row: Row, query: string) {
-  const value = `${row.name} ${row.model} ${row.effort}`.toLowerCase();
-  return query.toLowerCase().trim().split(/\s+/).every((term) =>
-    efforts.includes(term) ? row.effort.toLowerCase() === term : value.includes(term),
-  );
+  const value = `${row.name} ${row.model} ${row.effort} ${row.harness ?? ""}`.toLowerCase();
+  return query
+    .toLowerCase()
+    .trim()
+    .split(/\s+/)
+    .every((term) => (efforts.includes(term) ? row.effort.toLowerCase() === term : value.includes(term)));
 }
 export function compare(a: Row, b: Row, column: number, reverse: boolean) {
   const direction = reverse ? -1 : 1;
+  if (column === 6) return direction * (a.harness ?? "").localeCompare(b.harness ?? "");
+  if (column === 7) return direction * ((b.requests ?? 0) - (a.requests ?? 0));
   if (column === 1 || column === 2) {
     const field = column === 1 ? "minutes" : "cost";
     const x = a[field],

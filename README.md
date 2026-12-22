@@ -1,6 +1,6 @@
-# omo-codexbar
+# AgentBar
 
-OpenCode V2 模型跑分侧边栏。点击侧边栏或执行 `/codexbar` 查看 [CodexRadar](https://codexradar.com/) 排行榜。
+OpenCode V2 模型评测侧边栏。点击侧边栏或执行 `/agentbar` 查看 [CodexRadar](https://codexradar.com/) 任务成绩与 [AgentSpeed](https://agentspeed.run/stats/#performance-insights) 运行性能。保留 `/codexbar` 别名和 `omo-codexbar` 插件 ID，沿用已有偏好。
 
 ## 操作
 
@@ -10,7 +10,7 @@ OpenCode V2 模型跑分侧边栏。点击侧边栏或执行 `/codexbar` 查看 
 - 榜单中 `/` 实时筛选模型和强度，可输入 `astra high`。输入时 Enter 保留结果，Esc 撤销本次编辑。
 - 点击模型行或用 ↑↓ 选择，点击左侧复选框或按空格固定/取消固定。Enter 查看同一模型各档表现，Esc 返回。
 - Tab 依次切换「全部」「最新」「固定」「性价比优选」。在「固定」页用 Shift+↑↓ 调整侧边栏顺序。
-- `/` 搜索当前榜，←→ 切换排序字段，S 反向。也可点击表头排序，再点一次反向。B 循环切换四题、五题和多厂商历史榜。
+- `/` 搜索当前榜，←→ 切换排序字段，S 反向。也可点击表头排序，再点一次反向。B 循环切换四题、五题、运行性能和多厂商历史榜。后两榜可按 H 或点击 Harness 筛选。
 - N 展开侧边栏设置，可直接选择额外展示的新模型数量（0–5，默认 2）。固定和展示偏好由 OpenCode 插件存储保存。
 
 侧边栏显示四题榜。绿色为上游综合成本与成绩的帕累托前沿。智商为四题加权分（满分 150），分钟和美元是成功作答的每题端到端耗时和 API 等价费用，不含评审与失败尝试。五题榜单独显示官方总分、总耗时和总费用。两榜权重不同，请在同一榜内比较。
@@ -19,9 +19,11 @@ OpenCode V2 模型跑分侧边栏。点击侧边栏或执行 `/codexbar` 查看 
 
 固定模型保留手选档位和顺序。最新模型按首次发现顺序补足设定数量，同批沿用上游顺序，跳过已有固定档位的模型。侧边栏优先展示 medium，缺失时取首档；排行榜展示这批模型的全部档位。发现顺序不代表发布日期。刷新失败时保留本次运行中最近的有效榜单。
 
+运行性能按模型与 Harness 分组，汇总近 7 天各强度的请求。每组至少 1,000 次有效请求，性能参考值为 1,000。Enter 对比同模型的不同工具，空格分别固定。性能分不参与智力或性价比排序。
+
 ## 配置
 
-`~/.config/opencode/codexbar.json`（可由 `OPENCODE_CONFIG_DIR` 指定配置目录）
+`~/.config/opencode/agentbar.json`（文件不存在时读取 `codexbar.json`，可由 `OPENCODE_CONFIG_DIR` 指定配置目录）
 
 ```json
 {
