@@ -21,6 +21,49 @@ function label(value: unknown) {
   return typeof value === "string" ? value.replace(/[\x00-\x1f\x7f-\x9f]/g, "").trim() : "";
 }
 
+function archiveName(model: string) {
+  const brands: Record<string, string> = {
+    gpt: "GPT",
+    glm: "GLM",
+    deepseek: "DeepSeek",
+    dsh: "DSH",
+    hy4: "HY4",
+  };
+  return model
+    .replace(/^claude-(opus|sonnet)-(\d+)-(\d+)$/, "claude-$1-$2.$3")
+    .split("-")
+    .map((word) => brands[word] ?? word.charAt(0).toUpperCase() + word.slice(1))
+    .join(" ");
+}
+
+export function parseArchive(data: { source_updated_at?: string; points?: Record<string, unknown>[] }) {
+  const date = data?.source_updated_at?.slice(0, 10);
+  if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !Array.isArray(data.points))
+    throw new Error("历史榜格式异常");
+  const rows: Row[] = [];
+  for (const point of data.points) {
+    const id = label(point.model),
+      harness = label(point.harness),
+      effort = label(point.effort);
+    const score = metric(point.iq);
+    if (!id || !harness || !effort || score === undefined || score > 150) continue;
+    const model = `archive:${harness}:${id}`;
+    rows.push({
+      model,
+      key: `${model}:${effort}`,
+      name: archiveName(id),
+      effort,
+      score,
+      displayScore: score.toFixed(2),
+      minutes: metric(point.average_minutes),
+      cost: metric(point.average_price_usd),
+      preferred: false,
+    });
+  }
+  if (!rows.length) throw new Error("历史榜为空");
+  return { date, rows };
+}
+
 export function parseBoard(html: string): Board {
   const payload = (name: string) => {
     const match = html.match(
@@ -102,6 +145,12 @@ export function sidebar(rows: Row[], settings: Settings) {
 
 export const columns = ["智商", "分钟", "美元", "性价比", "模型", "强度"];
 const efforts = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
+export function matchesModel(row: Row, query: string) {
+  const value = `${row.name} ${row.model} ${row.effort}`.toLowerCase();
+  return query.toLowerCase().trim().split(/\s+/).every((term) =>
+    efforts.includes(term) ? row.effort.toLowerCase() === term : value.includes(term),
+  );
+}
 export function compare(a: Row, b: Row, column: number, reverse: boolean) {
   const direction = reverse ? -1 : 1;
   if (column === 1 || column === 2) {

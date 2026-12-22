@@ -1,5 +1,19 @@
 import { expect, test } from "bun:test";
-import { compact, compare, discover, numeric, parseBoard, sidebar } from "./benchmark";
+import { compact, compare, discover, matchesModel, numeric, parseArchive, parseBoard, sidebar } from "./benchmark";
+
+test("archive pins are isolated by source and harness", () => {
+  const point = { model: "claude-opus-5-5", effort: "medium", iq: 135, average_minutes: 3 };
+  const archive = parseArchive({
+    source_updated_at: "2026-10-01T23:00:27+08:00",
+    points: ["codex", "dsh"].map((harness) => ({ ...point, harness })),
+  });
+  expect(archive.date).toBe("2026-10-01");
+  expect(archive.rows[0].name).toBe("Claude Opus 5.5");
+  expect(archive.rows[0].cost).toBeUndefined();
+  const pins = ["claude-opus-5-5:medium", "archive:dsh:claude-opus-5-5:medium"];
+  expect(sidebar(archive.rows, { pins, discovered: [], latest: 0 }).pinned).toEqual([archive.rows[1]]);
+  expect(() => parseArchive({ points: [] })).toThrow();
+});
 
 const data = {
   protocol: "codex-four-weighted-150-v2",
@@ -33,6 +47,12 @@ const html = `<script data-mtr-payload>${JSON.stringify(data)}</script>
 <script data-two-task-payload>{"model_names":{"astra":"GPT-6.3 Astra"}}</script>
 <div data-cir-panel="total"><button data-cir-setting="astra:medium"><span class="cir-sr">Astra MEDIUM · 137.07 · 1.92刀 · 17.14分钟</span></button></table>`;
 const { four, five } = parseBoard(html);
+
+test("filter combines model fragments and exact effort labels", () => {
+  expect(matchesModel({ ...four[0], effort: "high" }, "Astra high")).toBe(true);
+  expect(matchesModel({ ...four[0], effort: "xhigh" }, "Astra high")).toBe(false);
+  expect(matchesModel(four[0], "medium 6.3")).toBe(true);
+});
 
 test("keeps the official totals separate from per-task economics", () => {
   expect(four[0]).toMatchObject({
