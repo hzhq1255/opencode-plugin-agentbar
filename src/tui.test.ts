@@ -2,7 +2,10 @@ import { expect, test } from "bun:test";
 import {
   compact,
   compare,
-  discover,
+  recordDiscovery,
+  catalog,
+  representatives,
+  type Settings,
   matchesModel,
   numeric,
   parseArchive,
@@ -173,11 +176,46 @@ test("invalid source cannot replace a working board", () => {
   expect(() => parseBoard(html.replace("weighted-150-v2", "unknown"))).toThrow();
 });
 test("new models precede previous discoveries; pins preserve order and exclude duplicate suggestions", () => {
-  const discovered = discover(four, ["astra"]);
-  expect(discovered).toEqual(["future", "astra"]);
-  const settings = { pins: ["astra:persistent", "astra:medium"], latest: 2, discovered };
+  const settings = { pins: ["astra:persistent", "astra:medium"], latest: 2, discovered: ["astra"] };
+  recordDiscovery(four, settings, 100);
+  expect(settings.discovered).toEqual(["future", "astra"]);
   expect(sidebar(four, settings)).toEqual({ pinned: [four[1], four[0]], latest: [four[2]] });
   expect(sidebar(four, { ...settings, latest: 0 }).latest).toEqual([]);
+});
+test("overview preserves previous discovery order and separates measured records", () => {
+  const settings: Settings = { pins: [], latest: 4, discovered: ["astra"] };
+  const usage = parseUsage(
+    {
+      contract: "deng-effort-usage/1",
+      source: "all",
+      window: "7d",
+      asOf: "2026-12-22",
+      items: ["astra", "gemini-4-neon", "claude-opus-5-5"].map((model, i) => ({
+        model,
+        source: "opencode",
+        effort: "high",
+        evidence: "recorded",
+        origin: "test",
+        requests: i + 1,
+      })),
+    },
+    "7d",
+  );
+  const rows = catalog({ four, five, round: "test" }, [], usage.rows);
+  recordDiscovery(rows, settings, 100);
+  expect(settings.discovered).toEqual(["claude-opus-5-5", "gemini-4-neon", "future", "astra"]);
+  const added = { ...rows.at(-1)!, harness: "Pi", key: "usage:pi:astra:high" };
+  recordDiscovery([added, ...rows], settings, 200);
+  expect(settings.firstSeen).toEqual({ "claude-opus-5-5": 100, "gemini-4-neon": 100, future: 100 });
+  expect(representatives(rows, settings)).toHaveLength(4);
+  settings.preferredHarness = "OpenCode";
+  const selected = representatives(rows, settings).find((r) => r.model === "astra")!;
+  expect(selected.harness).toBe("OpenCode");
+  expect(selected.score).toBeUndefined();
+  settings.pins = [selected.key];
+  expect(sidebar(rows, settings).latest.some((r) => r.model === "astra")).toBe(false);
+  expect(sidebar(rows, settings).pinned).toEqual([selected]);
+  for (const reverse of [true, false]) expect(compare(selected, rows[0], 0, reverse)).toBeGreaterThan(0);
 });
 test("missing costs sort last in both directions and never appear free", () => {
   expect(numeric(four[2].cost, 2)).toBe("—");

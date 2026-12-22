@@ -3,7 +3,8 @@ export type Row = {
   model: string;
   name: string;
   effort: string;
-  score: number;
+  score?: number;
+  kind?: "four" | "five" | "performance" | "usage";
   displayScore: string;
   minutes?: number;
   cost?: number;
@@ -14,7 +15,13 @@ export type Row = {
 };
 
 export type Board = { round: string; four: Row[]; five: Row[] };
-export type Settings = { pins: string[]; discovered: string[]; latest: number };
+export type Settings = {
+  pins: string[];
+  discovered: string[];
+  latest: number;
+  firstSeen?: Record<string, number>;
+  preferredHarness?: string;
+};
 
 function metric(value: unknown) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
@@ -33,7 +40,7 @@ function modelName(model: string) {
     hy4: "HY4",
   };
   return model
-    .replace(/^claude-(opus|sonnet)-(\d+)-(\d+)$/, "claude-$1-$2.$3")
+    .replace(/^claude-([a-z]+)-(\d+)-(\d+)$/, "claude-$1-$2.$3")
     .split("-")
     .map((word) => brands[word] ?? word.charAt(0).toUpperCase() + word.slice(1))
     .join(" ")
@@ -177,7 +184,7 @@ export function parseUsage(
     throw new Error("推理强度数据不可用");
   const groups = new Map<
     string,
-    { model: string; harness: string; known: number; counts: Map<string, number> }
+    { model: string; source: string; harness: string; known: number; counts: Map<string, number> }
   >();
   for (const item of data.items) {
     const model = label(item.model),
@@ -187,6 +194,7 @@ export function parseUsage(
     const key = JSON.stringify([model, source]);
     const group = groups.get(key) ?? {
       model,
+      source,
       harness: source ? harnessName(source) : "混合来源",
       known: 0,
       counts: new Map<string, number>(),
@@ -198,11 +206,12 @@ export function parseUsage(
   }
   const rows = [...groups.values()]
     .sort((a, b) => b.known - a.known)
-    .flatMap(({ model, harness, known, counts }) =>
+    .flatMap(({ model, source, harness, known, counts }) =>
       [...counts]
         .sort(([a, x], [b, y]) => Number(!a) - Number(!b) || y - x)
         .map(([effort, requests]) => ({
           model,
+          source,
           name: modelName(model),
           harness,
           effort: effort || "未知",
@@ -274,23 +283,112 @@ export function parseBoard(html: string): Board {
   return { round: label(data.round_id), four, five };
 }
 
-export function discover(rows: Row[], previous: string[]) {
-  const added = [...new Set(rows.map((r) => r.model))].filter((model) => !previous.includes(model));
-  return [...added, ...previous];
+export function vendor(model: string) {
+  const family = model.split("-")[0];
+  const brands: Record<string, string> = {
+    gpt: "OpenAI",
+    claude: "Anthropic",
+    gemini: "Google",
+    deepseek: "DeepSeek",
+    grok: "xAI",
+    glm: "Z.ai",
+    kimi: "Moonshot",
+    mimo: "Xiaomi",
+    minimax: "MiniMax",
+    hy4: "Tencent",
+  };
+  return family.startsWith("qwen") ? "Alibaba" : (brands[family] ?? "其他");
+}
+
+export function catalog(
+  board: Board,
+  performance: Row[],
+  usage: ReturnType<typeof parseUsage>["rows"],
+): Row[] {
+  const four = new Set(board.four.map((r) => r.key));
+  return [
+    ...board.four.map((r) => ({ ...r, kind: "four" as const })),
+    ...board.five.filter((r) => !four.has(r.key)).map((r) => ({ ...r, kind: "five" as const })),
+    ...performance.map((r) => ({ ...r, kind: "performance" as const })),
+    ...usage
+      .filter((r) => r.model !== "unknown" && r.source)
+      .map((r) => ({
+        key: `usage:${r.source}:${r.model}:${r.effort}`,
+        model: r.model,
+        name: r.name,
+        harness: r.harness,
+        effort: r.effort,
+        kind: "usage" as const,
+        requests: r.requests,
+        displayScore: "—",
+        preferred: false,
+      })),
+  ];
+}
+
+export function recordDiscovery(rows: Row[], settings: Settings, now: number) {
+  const totals = new Map<string, number>();
+  for (const r of rows)
+    totals.set(r.model, (totals.get(r.model) ?? 0) + (r.kind === "usage" ? (r.requests ?? 0) : 0));
+  const known = new Set(settings.discovered);
+  const added = [...totals.keys()]
+    .filter((id) => !known.has(id))
+    .sort((a, b) => totals.get(b)! - totals.get(a)! || a.localeCompare(b));
+  if (!added.length) return;
+  settings.firstSeen = { ...settings.firstSeen, ...Object.fromEntries(added.map((id) => [id, now])) };
+  settings.discovered = [...added, ...settings.discovered];
+}
+
+// Choose a real record, never attach a harness-wide score to a specific effort.
+export function representatives(rows: Row[], settings: Settings) {
+  const priority = (r: Row) =>
+    (r.harness && r.harness === settings.preferredHarness ? 10 : 0) +
+    (r.kind === "four"
+      ? 5
+      : r.kind === "performance"
+        ? 4
+        : r.kind === "five"
+          ? 3
+          : r.effort === "未知"
+            ? 0
+            : 1) +
+    (r.effort === "medium" ? 0.5 : 0);
+  const best = new Map<string, Row>();
+  for (const r of rows) {
+    const old = best.get(r.model);
+    if (
+      !old ||
+      priority(r) > priority(old) ||
+      (priority(r) === priority(old) && (r.requests ?? 0) > (old.requests ?? 0))
+    )
+      best.set(r.model, r);
+  }
+  const ordered: Row[] = [];
+  for (const id of settings.discovered) {
+    const r = best.get(id);
+    if (r) {
+      ordered.push(r);
+      best.delete(id);
+    }
+  }
+  return [...best.values(), ...ordered];
 }
 
 export function sidebar(rows: Row[], settings: Settings) {
-  const byKey = new Map(rows.map((row) => [row.key, row]));
-  const pinned = settings.pins.flatMap((key) => byKey.get(key) ?? []);
-  const latest: Row[] = [];
-  for (const model of settings.discovered) {
-    if (latest.length >= settings.latest) break;
-    if (pinned.some((r) => r.model === model)) continue;
-    const candidates = rows.filter((r) => r.model === model);
-    const row = candidates.find((r) => r.effort === "medium") ?? candidates[0];
-    if (row) latest.push(row);
+  const byKey = new Map(rows.map((r) => [r.key, r]));
+  const pinned = settings.pins.flatMap((k) => byKey.get(k) ?? []);
+  const taken = new Set(pinned.map((r) => r.model));
+  for (const key of settings.pins) {
+    const parts = key.split(":");
+    if (parts[0] === "performance" || parts[0] === "usage") taken.add(parts[2]);
+    else if (parts.length === 2) taken.add(parts[0]);
   }
-  return { pinned, latest };
+  return {
+    pinned,
+    latest: representatives(rows, settings)
+      .filter((r) => !taken.has(r.model))
+      .slice(0, settings.latest),
+  };
 }
 
 export const columns = ["智商", "分钟", "美元", "性价比", "模型", "强度"];
@@ -306,7 +404,11 @@ export function matchesModel(row: Pick<Row, "name" | "model" | "effort" | "harne
 export function compare(a: Row, b: Row, column: number, reverse: boolean) {
   const direction = reverse ? -1 : 1;
   if (column === 6) return direction * (a.harness ?? "").localeCompare(b.harness ?? "");
-  if (column === 7) return direction * ((b.requests ?? 0) - (a.requests ?? 0));
+  if (column === 7) {
+    if (a.requests === undefined || b.requests === undefined)
+      return Number(a.requests === undefined) - Number(b.requests === undefined);
+    return direction * (b.requests - a.requests);
+  }
   if (column === 1 || column === 2) {
     const field = column === 1 ? "minutes" : "cost";
     const x = a[field],
@@ -321,7 +423,21 @@ export function compare(a: Row, b: Row, column: number, reverse: boolean) {
     return (
       direction * (efforts.indexOf(a.effort) - efforts.indexOf(b.effort) || a.effort.localeCompare(b.effort))
     );
-  return direction * (b.score - a.score);
+  if (column === 0 || column === 8) {
+    const value = (r: Row) =>
+      column === 8
+        ? r.kind === "performance"
+          ? r.score
+          : undefined
+        : r.kind && r.kind !== "four"
+          ? undefined
+          : r.score;
+    const x = value(a),
+      y = value(b);
+    if (x === undefined || y === undefined) return Number(x === undefined) - Number(y === undefined);
+    return direction * (y - x);
+  }
+  return direction * ((b.score ?? 0) - (a.score ?? 0));
 }
 
 export function numeric(value: number | undefined, digits: number) {
@@ -331,5 +447,5 @@ export function numeric(value: number | undefined, digits: number) {
 }
 
 export function compact(row: Row) {
-  return `${row.effort.padEnd(10)} ${row.score.toFixed(1).padStart(5)} ${numeric(row.minutes, 1).padStart(5)} ${numeric(row.cost, 2).padStart(5)}`;
+  return `${row.effort.padEnd(10)} ${numeric(row.score, 1).padStart(5)} ${numeric(row.minutes, 1).padStart(5)} ${numeric(row.cost, 2).padStart(5)}`;
 }
