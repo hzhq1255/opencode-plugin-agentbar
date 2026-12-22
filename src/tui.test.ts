@@ -1,14 +1,14 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import {
   compact,
   compare,
-  recordDiscovery,
-  catalog,
+  releaseDates,
+  parseGemini,
   representatives,
   type Settings,
   matchesModel,
   numeric,
-  parseArchive,
   parseBoard,
   parsePerformance,
   parseUsage,
@@ -66,7 +66,7 @@ test("performance uses per-harness scores and request thresholds", () => {
     cache: "90.0%",
   });
   expect(rows.filter((r) => matchesModel(r, "deepseek claude code"))).toEqual([rows[1]]);
-  expect(sidebar(rows, { pins: [rows[1].key], latest: 0, discovered: [] }).pinned).toEqual([rows[1]]);
+  expect(sidebar(rows, { pins: [rows[1].key], latest: 0 }).pinned).toEqual([rows[1]]);
   expect(compare(rows[0], rows[1], 7, false)).toBeGreaterThan(0);
   expect(() => parsePerformance({ ...data, enabled: false })).toThrow();
   expect(() => parsePerformance({ ...data, period: "24h" })).toThrow();
@@ -107,20 +107,6 @@ test("usage groups requests per harness before search and separates unknowns", (
   expect(() => parseUsage({ ...data, items: [{ ...item, requests: -1 }] }, "7d")).toThrow();
 });
 
-test("archive pins are isolated by source and harness", () => {
-  const point = { model: "claude-opus-5-5", effort: "medium", iq: 135, average_minutes: 3 };
-  const archive = parseArchive({
-    source_updated_at: "2026-10-01T23:00:27+08:00",
-    points: ["codex", "dsh"].map((harness) => ({ ...point, harness })),
-  });
-  expect(archive.date).toBe("2026-10-01");
-  expect(archive.rows[0].name).toBe("Claude Opus 5.5");
-  expect(archive.rows[0].cost).toBeUndefined();
-  const pins = ["claude-opus-5-5:medium", "archive:dsh:claude-opus-5-5:medium"];
-  expect(sidebar(archive.rows, { pins, discovered: [], latest: 0 }).pinned).toEqual([archive.rows[1]]);
-  expect(() => parseArchive({ points: [] })).toThrow();
-});
-
 const data = {
   protocol: "codex-four-weighted-150-v2",
   round_id: "round-20261221",
@@ -151,7 +137,7 @@ const data = {
 };
 const html = `<script data-mtr-payload>${JSON.stringify(data)}</script>
 <script data-two-task-payload>{"model_names":{"astra":"GPT-6.3 Astra"}}</script>
-<div data-cir-panel="total"><button data-cir-setting="astra:medium"><span class="cir-sr">Astra MEDIUM · 137.07 · 1.92刀 · 17.14分钟</span></button></table>`;
+<div data-cir-panel="total">五题总分 /150<button data-cir-setting="astra:medium"><span class="cir-sr">Astra MEDIUM · 137.07 · 1.92刀 · 17.14分钟</span></button></table>`;
 const { four, five } = parseBoard(html);
 
 test("filter combines model fragments and exact effort labels", () => {
@@ -168,54 +154,133 @@ test("keeps the official totals separate from per-task economics", () => {
     minutes: 3.248,
     preferred: true,
   });
-  expect(five[0]).toMatchObject({ score: 137.07, cost: 1.92, minutes: 17.14, preferred: false });
+  expect(five[0]).toMatchObject({
+    score: 137.07,
+    cost: 1.92 / 5,
+    minutes: 17.14 / 5,
+    preferred: false,
+    harness: "Codex",
+    key: four[0].key,
+  });
+  expect(parseBoard(html.replace("五题总分", "四题总分")).five).toHaveLength(0);
   expect(four[2].effort).toBe("new");
 });
 test("invalid source cannot replace a working board", () => {
   expect(() => parseBoard("")).toThrow();
   expect(() => parseBoard(html.replace("weighted-150-v2", "unknown"))).toThrow();
 });
-test("new models precede previous discoveries; pins preserve order and exclude duplicate suggestions", () => {
-  const settings = { pins: ["astra:persistent", "astra:medium"], latest: 2, discovered: ["astra"] };
-  recordDiscovery(four, settings, 100);
-  expect(settings.discovered).toEqual(["future", "astra"]);
-  expect(sidebar(four, settings)).toEqual({ pinned: [four[1], four[0]], latest: [four[2]] });
-  expect(sidebar(four, { ...settings, latest: 0 }).latest).toEqual([]);
+test("latest orders by release, breaks ties by id and skips unknown and pinned combinations", () => {
+  const settings = { pins: ["astra:persistent", "astra:medium"], latest: 2 };
+  const rows = four.map((r) => ({ ...r, released: "2026-12-03" }));
+  const other = (model: string, released?: string) => ({
+    ...four[0],
+    model,
+    key: model + ":medium",
+    released,
+  });
+  const list = [
+    other("missing"),
+    other("old", "2026-12-01"),
+    other("z", "2026-12-02"),
+    other("a", "2026-12-02"),
+    ...rows,
+  ];
+  expect(sidebar(list, settings)).toEqual({ pinned: [rows[1], rows[0]], latest: [rows[2], list[3]] });
+  expect(sidebar(list, { ...settings, latest: 5 }).latest).toHaveLength(4);
+  expect(sidebar(list, { ...settings, latest: 0 }).latest).toEqual([]);
 });
-test("overview preserves previous discovery order and separates measured records", () => {
-  const settings: Settings = { pins: [], latest: 4, discovered: ["astra"] };
-  const usage = parseUsage(
+test("latest vendor keeps the representative when only another effort is pinned", () => {
+  const medium = { ...four[0], model: "gpt-6.3-astra", key: "gpt-6.3-astra:medium", released: "2026-12-11" };
+  const high = { ...medium, key: "gpt-6.3-astra:high", effort: "high" };
+  const google = { ...medium, key: "gemini-helium:medium", model: "gemini-helium", released: "2026-12-18" };
+  const rows = [google, high, medium];
+  const settings = { pins: [high.key], latest: 1 };
+  expect(sidebar(rows, settings).latest).toEqual([google]);
+  expect(sidebar(rows, { ...settings, latestVendor: "OpenAI" })).toEqual({
+    latest: [medium],
+    pinned: [high],
+  });
+});
+test("release dates exclude reseller dates, impossible days and upcoming models", () => {
+  const dates = releaseDates(
     {
-      contract: "deng-effort-usage/1",
-      source: "all",
-      window: "7d",
-      asOf: "2026-12-22",
-      items: ["astra", "gemini-4-neon", "claude-opus-5-5"].map((model, i) => ({
-        model,
-        source: "opencode",
-        effort: "high",
-        evidence: "recorded",
-        origin: "test",
-        requests: i + 1,
-      })),
+      google: {
+        models: {
+          a: { id: "gemini-helium", release_date: "2026-12-18" },
+          b: { id: "gemini-next", release_date: "2026-12-24" },
+          c: { id: "gemini-bad", release_date: "2026-02-30" },
+        },
+      },
+      opencode: { models: { a: { id: "gemini-helium", release_date: "2026-12-19" } } },
     },
-    "7d",
+    "2026-12-22",
   );
-  const rows = catalog({ four, five, round: "test" }, [], usage.rows);
-  recordDiscovery(rows, settings, 100);
-  expect(settings.discovered).toEqual(["claude-opus-5-5", "gemini-4-neon", "future", "astra"]);
-  const added = { ...rows.at(-1)!, harness: "Pi", key: "usage:pi:astra:high" };
-  recordDiscovery([added, ...rows], settings, 200);
-  expect(settings.firstSeen).toEqual({ "claude-opus-5-5": 100, "gemini-4-neon": 100, future: 100 });
-  expect(representatives(rows, settings)).toHaveLength(4);
-  settings.preferredHarness = "OpenCode";
-  const selected = representatives(rows, settings).find((r) => r.model === "astra")!;
-  expect(selected.harness).toBe("OpenCode");
-  expect(selected.score).toBeUndefined();
-  settings.pins = [selected.key];
-  expect(sidebar(rows, settings).latest.some((r) => r.model === "astra")).toBe(false);
-  expect(sidebar(rows, settings).pinned).toEqual([selected]);
-  for (const reverse of [true, false]) expect(compare(selected, rows[0], 0, reverse)).toBeGreaterThan(0);
+  expect([...dates]).toEqual([["gemini-helium", "2026-12-18"]]);
+});
+test("performance pins do not hide task scores", () => {
+  const settings: Settings = { pins: ["performance:codex:astra"], latest: 4 };
+  const row = { ...four[0], released: "2026-12-01" };
+  expect(sidebar([row], settings)).toEqual({ pinned: [], latest: [row] });
+  settings.preferredHarness = "Pi";
+  const added = { ...four[1], harness: "Pi" };
+  expect(representatives([...four, added], settings)).toContain(added);
+});
+const tasks = ["pelican", "pompeii", "combined", "candy"].map((id) => ({ id }));
+const raw = JSON.stringify({
+  schema: 1,
+  round: { id: "a", state: "complete", score_max: 150 },
+  tasks,
+  catalog: { harness: "Antigravity CLI" },
+  models: [{ id: "gemini-4-neon", variants: [{ id: "n", effort: "medium", score: 137.4 }] }],
+});
+const metrics = {
+  schema: "gemini-iq-metrics/1",
+  round_id: "a",
+  score_source_sha256: createHash("sha256").update(raw).digest("hex"),
+  items: tasks.map(({ id }, i) => ({
+    variant_id: "n",
+    task_id: id,
+    duration_seconds: 60 * (i + 1),
+    api_equivalent_usd: 0.5,
+  })),
+};
+test("Gemini four-task averages require complete per-field measurements", () => {
+  expect(parseGemini(raw, metrics)[0]).toMatchObject({
+    score: 137.4,
+    minutes: 2.5,
+    cost: 0.5,
+    harness: "Antigravity CLI",
+  });
+  const items = metrics.items.map((t, i) => (i ? t : { ...t, duration_seconds: 0 }));
+  expect(parseGemini(raw, { ...metrics, items })[0]).toMatchObject({ minutes: undefined, cost: 0.5 });
+});
+test("Gemini five uses the published score and means of five matching measurements", () => {
+  const extra = {
+    schema: 1,
+    formal: true,
+    parent: "a",
+    fourScoreSha256: metrics.score_source_sha256,
+    weights: { nailong: 90 },
+    progress: { total: 1, graded: 1 },
+    rows: [{ model: "gemini-4-neon", effort: "medium", total: 142, nailong: { seconds: 300, usd: 1 } }],
+  };
+  expect(parseGemini(raw, metrics, extra)[0]).toMatchObject({
+    score: 142,
+    minutes: 3,
+    cost: 0.6,
+    key: parseGemini(raw, metrics)[0].key,
+  });
+  for (const change of [
+    { formal: false },
+    { parent: "b" },
+    { fourScoreSha256: "wrong" },
+    { progress: { total: 1, graded: 0 } },
+  ])
+    expect(() => parseGemini(raw, metrics, { ...extra, ...change })).toThrow();
+});
+test("Gemini refuses stale metrics even with a matching round id", () => {
+  expect(() => parseGemini(raw + " ", metrics)).toThrow();
+  expect(() => parseGemini(raw, { ...metrics, round_id: "b" })).toThrow();
 });
 test("missing costs sort last in both directions and never appear free", () => {
   expect(numeric(four[2].cost, 2)).toBe("—");
