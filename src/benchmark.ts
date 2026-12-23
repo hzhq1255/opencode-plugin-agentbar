@@ -15,13 +15,17 @@ export type Row = {
   harness?: string;
   requests?: number;
   metrics?: ReturnType<typeof performanceMetrics>;
+  speed?: Row;
+  waitSeconds?: number;
+  outputRate?: number;
 };
 
 export type Board = { round: string; four: Row[]; five: Row[] };
 export type Settings = {
+  sidebarView?: "tasks" | "runtime";
   taskSet?: "four" | "five";
   pins: string[];
-  latest: number;
+  latest?: number;
   latestVendor?: string;
   preferredHarness?: string;
 };
@@ -57,14 +61,21 @@ function harnessName(id: string) {
     opencode: "OpenCode",
     dsh: "DSH",
     claudeDesktop: "Claude Desktop",
-    omp: "oh-my-pi",
+    omp: "Oh My Pi",
+    antigravity: "Antigravity CLI",
+    deepseek: "DeepSeek",
+    kimi: "Kimi",
+    openclaw: "OpenClaw",
+    workbuddy: "WorkBuddy",
+    codebuddyCode: "CodeBuddy Code",
+    qoderCli: "Qoder CLI",
     pi: "Pi",
   };
   return names[id] ?? id;
 }
 
 export const performanceUrl =
-  "https://speed-api.codexradar.com/api/agent-speed/public/perf-scores?source=all&period=7d&scope=codex-cc-native-models-v3";
+  "https://speed-api.codexradar.com/api/agent-speed/public/perf-scores?source=all&period=7d";
 
 type Components = Partial<Record<"S" | "U" | "L" | "N" | "H" | "T" | "R", { measure: number | null } | null>>;
 function performanceMetrics(parts: Components = {}) {
@@ -85,7 +96,7 @@ function performanceMetrics(parts: Components = {}) {
 
 export function parsePerformance(data: {
   contract: string;
-  scope: string;
+  source: string;
   period: string;
   referenceScore: number;
   enabled: boolean;
@@ -101,7 +112,7 @@ export function parsePerformance(data: {
 }) {
   if (
     data?.contract !== "deng-perf-score/1" ||
-    data.scope !== "codex-cc-native-models-v3" ||
+    data.source !== "all" ||
     data.period !== "7d" ||
     data.referenceScore !== 1000 ||
     data.enabled !== true ||
@@ -112,13 +123,17 @@ export function parsePerformance(data: {
   const rows: Row[] = [];
   for (const model of data.models) {
     const id = label(model.id);
+    if (id === "unknown") continue;
     if (!id || !Array.isArray(model.bySource)) throw new Error("AgentSpeed 模型格式异常");
     for (const part of model.bySource) {
       const source = label(part.source),
         requests = metric(part.stats?.n),
         score = metric(part.pooled?.score);
       if (!source || requests === undefined || requests < 1000 || score === undefined) continue;
+      const wait = metric(part.pooled?.components?.L?.measure);
       rows.push({
+        waitSeconds: wait === undefined ? undefined : wait / 1000,
+        outputRate: metric(part.pooled?.components?.T?.measure),
         key: `performance:${source}:${id}`,
         model: id,
         name: modelName(id),
@@ -136,6 +151,40 @@ export function parsePerformance(data: {
 }
 
 export type UsageWindow = "7d" | "24h";
+
+export function readIntervals(read: (file: string) => string) {
+  for (const file of ["agentbar.jsonc", "agentbar.json", "codexbar.json"]) {
+    try {
+      const raw = read(file);
+      const config = file.endsWith(".jsonc") ? Bun.JSONC.parse(raw) : JSON.parse(raw);
+      return refreshIntervals(config.refreshInterval);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      console.warn(`AgentBar: ${file} 无法读取刷新间隔，使用各数据源默认值`);
+      break;
+    }
+  }
+  return refreshIntervals();
+}
+
+// Config values are seconds. Keep legacy numeric overrides for existing installations.
+export function refreshIntervals(value?: unknown) {
+  const seconds = (key: string, fallback: number) => {
+    const n = value && typeof value === "object" ? (value as Record<string, unknown>)[key] : value;
+    return (typeof n === "number" && n > 0 && n * 1000 <= 2147483647 ? n : fallback) * 1000;
+  };
+  return {
+    tasks: seconds("tasks", 21600),
+    performance: seconds("performance", 3600),
+    "7d": seconds("7d", 10800),
+    "24h": seconds("24h", 3600),
+    dates: typeof value === "number" ? 3600000 : seconds("dates", 43200),
+  };
+}
+
+export function usageDue(updated: number | undefined, interval: number, now = Date.now()) {
+  return updated === undefined || now - updated >= interval;
+}
 type UsageItem = {
   model: string;
   source: string | null;
@@ -219,7 +268,7 @@ export function parseBoard(html: string): Board {
     const metrics = item.chart_metrics;
     four.push({
       harness: label(item.harness) || "Codex",
-      key: `${model}:${effort}`,
+      key: `${model}:${effort}:${label(item.harness) || "Codex"}`,
       model,
       effort,
       name: label(names[model]) || model,
@@ -249,7 +298,7 @@ export function parseBoard(html: string): Board {
       harness: "Codex",
       model,
       effort,
-      key: `${model}:${effort}`,
+      key: `${model}:${effort}:Codex`,
       name: label(names[model]) || model,
       score,
       displayScore: score.toFixed(2),
@@ -357,7 +406,7 @@ export function parseGemini(
         return total / (extra ? 5 : 4) / (field === "duration_seconds" ? 60 : 1);
       }
       rows.push({
-        key: `${id}:${effort}`,
+        key: `${id}:${effort}:${label(data.catalog.harness)}`,
         model: id,
         name: label(model.name) || modelName(id),
         effort,
@@ -395,7 +444,9 @@ export function releaseDates(
 // Choose a real record, never attach a harness-wide score to a specific effort.
 export function representatives(rows: Row[], settings: Settings) {
   const priority = (r: Row) =>
-    (r.harness && r.harness === settings.preferredHarness ? 10 : 0) + (r.effort === "medium" ? 0.5 : 0);
+    (r.effort ? 4 : r.metrics ? 2 : 0) +
+    (r.harness && r.harness === settings.preferredHarness ? 1 : 0) +
+    (r.effort === "medium" ? 0.5 : 0);
   const best = new Map<string, Row>();
   for (const r of rows) {
     const old = best.get(r.model);
@@ -406,25 +457,163 @@ export function representatives(rows: Row[], settings: Settings) {
   );
 }
 
-export function sidebar(rows: Row[], settings: Settings) {
-  const byKey = new Map(rows.map((r) => [r.key, r]));
-  const pinned = settings.pins.flatMap((k) => byKey.get(k) ?? []);
-  const taken = new Set(settings.pins);
-  return {
-    pinned,
-    latest: representatives(rows, settings)
-      .filter(
-        (r) =>
-          r.released &&
-          !taken.has(r.key) &&
-          (!settings.latestVendor || vendor(r.model) === settings.latestVendor),
-      )
-      .slice(0, settings.latest),
-  };
+export function migratePins(rows: Row[], settings: Settings) {
+  const legacy = new Map(rows.map((r) => [`${r.model}:${r.effort}`, r.key]));
+  const pins = settings.pins.map((k) => legacy.get(k) ?? k);
+  const latest = representatives(rows, settings)
+    .filter(
+      (r) =>
+        r.released &&
+        !pins.includes(r.key) &&
+        (!settings.latestVendor || vendor(r.model) === settings.latestVendor),
+    )
+    .slice(0, settings.latest ?? 0);
+  return [...new Set([...latest.map((r) => r.key), ...pins])];
 }
 
-export const columns = ["智商", "分钟", "美元", "性价比", "模型", "强度"];
-const efforts = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
+export function sidebar(rows: Row[], settings: Settings) {
+  const byKey = new Map(rows.filter(hasEffort).map((r) => [r.key, r]));
+  return settings.pins.flatMap((k) => byKey.get(k) ?? []);
+}
+
+export function usageSummaries(rows: ReturnType<typeof parseUsage>["rows"], speeds: Row[]) {
+  const qualified = new Set(speeds.map((r) => r.key));
+  const totals = new Map<string, Row>();
+  for (const { source, model, name, harness, requests } of rows) {
+    if (model === "unknown") continue;
+    const key = `performance:${source}:${model}`;
+    if (qualified.has(key)) continue;
+    const old = totals.get(key);
+    if (old) old.requests = old.requests! + requests;
+    else
+      totals.set(key, {
+        key,
+        model,
+        name,
+        harness,
+        requests,
+        effort: "",
+        displayScore: "",
+        preferred: false,
+      });
+  }
+  return [...totals.values()].sort((a, b) => b.requests! - a.requests!);
+}
+
+// Use the Radar identity even before an assessment exists for this effort.
+export function usageEfforts(
+  tasks: Row[],
+  week: ReturnType<typeof parseUsage>["rows"],
+  day: ReturnType<typeof parseUsage>["rows"] = [],
+) {
+  const seen = new Set(tasks.map((r) => r.key));
+  const rows: Row[] = [];
+  for (const window of [week, day]) {
+    for (const { model, name, harness, effort, requests } of window) {
+      if (model === "unknown" || effort === "未知") continue;
+      const key = `${model}:${effort}:${harness}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      rows.push({
+        key,
+        model,
+        name,
+        harness,
+        effort,
+        requests: window === week ? requests : undefined,
+        displayScore: "-",
+        preferred: false,
+      });
+    }
+  }
+  return rows;
+}
+
+export function hasEffort(row: Row) {
+  return !!row.effort && row.effort !== "未知" && row.effort !== "unknown";
+}
+
+export function detailRows(table: Row[], target: Row) {
+  return table.filter((row) => hasEffort(row) && sameGroup(row, target));
+}
+
+export function isNew(date?: string, now = Date.now()) {
+  if (!date) return false;
+  const age = now - Date.parse(date);
+  return age >= 0 && age < 30 * 86400000;
+}
+
+export function sameGroup(a: Pick<Row, "model" | "harness">, b: Pick<Row, "model" | "harness">) {
+  return a.model === b.model && !!a.harness && a.harness === b.harness;
+}
+
+// Keep the task score separate from the seven-day, all-efforts performance record.
+export function joinBenchmarks(records: Row[], preferredHarness?: string) {
+  const groups = new Map<string, Row>();
+  const groupKey = (r: Row) => JSON.stringify([r.model, r.harness]);
+  for (const r of records) if (!r.effort && r.harness) groups.set(groupKey(r), r);
+  const matched = new Set<string>();
+  const rows: Row[] = [];
+  for (const r of records) {
+    if (!hasEffort(r)) continue;
+    const speed = groups.get(groupKey(r));
+    if (speed) matched.add(speed.key);
+    rows.push({ ...r, speed });
+  }
+  for (const r of records) if (!r.effort && !matched.has(r.key)) rows.push(speedOnly(r));
+  return rows.sort(
+    (a, b) =>
+      (b.released ?? "").localeCompare(a.released ?? "") ||
+      a.model.localeCompare(b.model) ||
+      Number(b.harness === preferredHarness) - Number(a.harness === preferredHarness) ||
+      Number(!!b.effort) - Number(!!a.effort) ||
+      (a.harness ?? "").localeCompare(b.harness ?? "") ||
+      efforts.indexOf(a.effort) - efforts.indexOf(b.effort),
+  );
+}
+
+export function speedOnly(row: Row): Row {
+  return { ...row, score: undefined, displayScore: "-", speed: row };
+}
+
+export const columns = ["模型", "Harness", "强度", "智商", "分钟", "美元", "性能", "首字s", "TPS"] as const;
+export type Column = (typeof columns)[number];
+export function field(row: Row, col: Column) {
+  switch (col) {
+    case "模型":
+      return row.name;
+    case "Harness":
+      return row.harness;
+    case "强度":
+      return row.effort || undefined;
+    case "智商":
+      return row.score;
+    case "分钟":
+      return row.minutes;
+    case "美元":
+      return row.cost;
+    case "性能":
+      return row.speed?.score;
+    case "首字s":
+      return row.speed?.waitSeconds;
+    case "TPS":
+      return row.speed?.outputRate;
+  }
+}
+export const descending = (col: Column) => col === "智商" || col === "性能" || col === "TPS";
+const efforts = [
+  "off",
+  "on",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+  "ultracode",
+  "persistent",
+];
 export function matchesModel(row: Pick<Row, "name" | "model" | "effort" | "harness">, query: string) {
   const value = `${row.name} ${row.model} ${row.effort} ${row.harness ?? ""}`.toLowerCase();
   return query
@@ -433,29 +622,14 @@ export function matchesModel(row: Pick<Row, "name" | "model" | "effort" | "harne
     .split(/\s+/)
     .every((term) => (efforts.includes(term) ? row.effort.toLowerCase() === term : value.includes(term)));
 }
-export function compare(a: Row, b: Row, column: number, reverse: boolean) {
-  const direction = reverse ? -1 : 1;
-  if (column === 6) return direction * (a.harness ?? "").localeCompare(b.harness ?? "");
-  if (column === 7) {
-    if (a.requests === undefined || b.requests === undefined)
-      return Number(a.requests === undefined) - Number(b.requests === undefined);
-    return direction * (b.requests - a.requests);
-  }
-  if (column === 1 || column === 2) {
-    const field = column === 1 ? "minutes" : "cost";
-    const x = a[field],
-      y = b[field];
-    if (x === undefined || y === undefined) return Number(x === undefined) - Number(y === undefined);
-    return direction * (x - y);
-  }
-  if (column === 3 && a.preferred !== b.preferred)
-    return direction * (Number(b.preferred) - Number(a.preferred));
-  if (column === 4) return direction * a.name.localeCompare(b.name, "en", { numeric: true });
-  if (column === 5)
-    return (
-      direction * (efforts.indexOf(a.effort) - efforts.indexOf(b.effort) || a.effort.localeCompare(b.effort))
-    );
-  return direction * ((b.score ?? 0) - (a.score ?? 0));
+export function compare(a: Row, b: Row, column: Column, reverse: boolean) {
+  const x = field(a, column),
+    y = field(b, column);
+  if (x === undefined || y === undefined) return Number(x === undefined) - Number(y === undefined);
+  const direction = descending(column) !== reverse ? -1 : 1;
+  if (typeof x === "number" && typeof y === "number") return direction * (x - y);
+  const rank = column === "强度" ? efforts.indexOf(a.effort) - efforts.indexOf(b.effort) : 0;
+  return direction * (rank || String(x).localeCompare(String(y), "en", { numeric: true }));
 }
 
 export function numeric(value: number | undefined, digits: number) {
@@ -464,6 +638,21 @@ export function numeric(value: number | undefined, digits: number) {
   return value.toFixed(digits);
 }
 
-export function compact(row: Row) {
-  return `${row.effort.padEnd(10)} ${numeric(row.score, 1).padStart(5)} ${numeric(row.minutes, 1).padStart(5)} ${numeric(row.cost, 2).padStart(5)}`;
+export function compact(row: Row, runtime = false, share?: number) {
+  const cell = (value: number | undefined, digits: number, width: number) => {
+    if (value === undefined) return "-";
+    for (let d = digits; d >= 0; d--) {
+      const s = numeric(value, d);
+      if (s.length <= width) return s;
+    }
+    return `>${"9".repeat(width - 1)}`;
+  };
+  const effort = row.effort.length > 10 ? row.effort.slice(0, 9) + "…" : row.effort;
+  if (runtime) {
+    const speed = row.speed;
+    const score = cell(speed?.score, 0, 4);
+    const percent = !row.effort || share === undefined ? "-" : `${numeric(share * 100, 1)}%`;
+    return [effort, score, cell(speed?.waitSeconds, 2, 5), cell(speed?.outputRate, 0, 3), percent];
+  }
+  return [effort, cell(row.score, 2, 6), cell(row.minutes, 2, 6), cell(row.cost, 3, 7)];
 }
