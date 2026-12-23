@@ -2,7 +2,15 @@ import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
   compact,
+  detailRows,
+  migratePins,
+  isNew,
+  usageSummaries,
+  usageEfforts,
   compare,
+  field,
+  joinBenchmarks,
+  speedOnly,
   releaseDates,
   parseGemini,
   representatives,
@@ -12,9 +20,66 @@ import {
   parseBoard,
   parsePerformance,
   parseUsage,
+  refreshIntervals,
+  readIntervals,
+  usageDue,
   sidebar,
 } from "./benchmark";
 
+test("configuration prefers commented JSONC, then JSON, then the legacy filename", () => {
+  const files = new Map([
+    [
+      "agentbar.jsonc",
+      `{
+      // per-source intervals in seconds
+      "example": "https://example.org/*test*/",
+      "refreshInterval": { /* tasks */ "tasks": 7200, },
+    }`,
+    ],
+    ["agentbar.json", '{"refreshInterval":600}'],
+    ["codexbar.json", '{"refreshInterval":300}'],
+  ]);
+  const read = (file: string) => {
+    if (!files.has(file)) throw Object.assign(new Error(), { code: "ENOENT" });
+    return files.get(file)!;
+  };
+  expect(readIntervals(read)).toEqual(refreshIntervals({ tasks: 7200 }));
+  files.delete("agentbar.jsonc");
+  expect(readIntervals(read)).toEqual(refreshIntervals(600));
+  files.delete("agentbar.json");
+  expect(readIntervals(read)).toEqual(refreshIntervals(300));
+  files.clear();
+  expect(readIntervals(read)).toEqual(refreshIntervals());
+});
+
+test("sources have independent intervals and daily usage expires on demand", () => {
+  const hour = 3600000;
+  const defaults = refreshIntervals();
+  expect(defaults).toEqual({
+    tasks: 6 * hour,
+    performance: hour,
+    "7d": 3 * hour,
+    "24h": hour,
+    dates: 12 * hour,
+  });
+  expect(refreshIntervals({ tasks: 60, performance: -1 })).toEqual({ ...defaults, tasks: 60000 });
+  expect(refreshIntervals(300).tasks).toBe(300000);
+  expect(usageDue(undefined, defaults["24h"], 0)).toBe(true);
+  expect(usageDue(1000, defaults["24h"], hour + 999)).toBe(false);
+  expect(usageDue(1000, defaults["24h"], hour + 1000)).toBe(true);
+});
+
+test("details only list named efforts from the selected model and harness", () => {
+  const group = { ...four[0], effort: "" };
+  const unknown = { ...group, effort: "未知" };
+  const usage = { ...group, effort: "high", score: undefined };
+  expect(detailRows([group, unknown], group)).toEqual([]);
+  expect(detailRows([group, unknown, ...four, usage, { ...usage, harness: "Other" }], group)).toEqual([
+    four[0],
+    four[1],
+    usage,
+  ]);
+});
 test("performance uses per-harness scores and request thresholds", () => {
   const part = (source: string, n: number, score: number | null) => ({
     source,
@@ -34,7 +99,7 @@ test("performance uses per-harness scores and request thresholds", () => {
   });
   const data = {
     contract: "deng-perf-score/1",
-    scope: "codex-cc-native-models-v3",
+    source: "all",
     period: "7d",
     referenceScore: 1000,
     enabled: true,
@@ -66,8 +131,10 @@ test("performance uses per-harness scores and request thresholds", () => {
     cache: "90.0%",
   });
   expect(rows.filter((r) => matchesModel(r, "deepseek claude code"))).toEqual([rows[1]]);
-  expect(sidebar(rows, { pins: [rows[1].key], latest: 0 }).pinned).toEqual([rows[1]]);
-  expect(compare(rows[0], rows[1], 7, false)).toBeGreaterThan(0);
+  expect(sidebar(rows, { pins: [rows[1].key] })).toEqual([]);
+  expect(compare(speedOnly(rows[0]), speedOnly(rows[1]), "性能", false)).toBeGreaterThan(0);
+  expect(field(speedOnly(rows[0]), "首字s")).toBe(0);
+  expect(field(speedOnly(rows[0]), "TPS")).toBe(12.3);
   expect(() => parsePerformance({ ...data, enabled: false })).toThrow();
   expect(() => parsePerformance({ ...data, period: "24h" })).toThrow();
 });
@@ -96,6 +163,23 @@ test("usage groups requests per harness before search and separates unknowns", (
     ],
   };
   const { rows } = parseUsage(data, "7d");
+  const summaries = usageSummaries(rows, []);
+  const levels = usageEfforts([], rows);
+  const key = "future:off:OpenCode";
+  const pins = [summaries[0].key, key];
+  expect(levels.map((r) => r.key)).toEqual([key, "future:new:OpenCode", "future:off:混合来源"]);
+  expect(compact(levels[0], true, rows[0].share)).toEqual(["off", "-", "-", "-", "75.0%"]);
+  const joined = joinBenchmarks([...summaries, ...levels]);
+  expect(joined.some((r) => r.key === summaries[0].key)).toBe(false);
+  expect(sidebar(joined, { pins }).map((r) => r.key)).toEqual([key]);
+  expect(sidebar(joinBenchmarks(summaries), { pins })).toEqual([]);
+  expect(pins).toEqual([summaries[0].key, key]);
+  expect(joined.find((r) => r.key === key)?.score).toBeUndefined();
+  expect(joined.find((r) => r.key === key)?.speed).toBe(summaries[0]);
+  expect(usageEfforts([levels[0]], rows).map((r) => r.key)).not.toContain(key);
+  expect(usageEfforts([], [], rows)[0]).toMatchObject({ key, requests: undefined });
+  expect(summaries[0]).toMatchObject({ key: "performance:opencode:future", requests: 24 });
+  expect(usageSummaries(rows, [summaries[0]])).toHaveLength(2);
   expect(rows.filter((r) => matchesModel(r, "opencode off")).map((r) => [r.requests, r.share])).toEqual([
     [3, 0.75],
   ]);
@@ -139,6 +223,33 @@ const html = `<script data-mtr-payload>${JSON.stringify(data)}</script>
 <script data-two-task-payload>{"model_names":{"astra":"GPT-6.3 Astra"}}</script>
 <div data-cir-panel="total">五题总分 /150<button data-cir-setting="astra:medium"><span class="cir-sr">Astra MEDIUM · 137.07 · 1.92刀 · 17.14分钟</span></button></table>`;
 const { four, five } = parseBoard(html);
+test("one row per effort joins only same model and harness, no duplicate aggregate", () => {
+  const perf = {
+    ...four[0],
+    key: "performance:codex:astra",
+    score: 1010,
+    effort: "",
+    minutes: undefined,
+    cost: undefined,
+    waitSeconds: 0.9,
+    outputRate: 52,
+  };
+  const other = { ...perf, harness: "OpenCode", key: "performance:opencode:astra" };
+  const rows = joinBenchmarks([...four, perf, other]);
+  expect(rows).toHaveLength(4);
+  expect(rows.filter((r) => r.speed === perf).map((r) => r.score)).toEqual([four[0].score, four[1].score]);
+  const single = rows.find((r) => r.key === other.key)!;
+  expect(single.score).toBeUndefined();
+  expect(field(single, "性能")).toBe(1010);
+  const missing = rows.find((r) => r.model === "future")!;
+  expect(missing.speed).toBeUndefined();
+  expect(joinBenchmarks([four[0], other]).find((r) => r.effort)?.speed).toBeUndefined();
+  for (const reverse of [true, false]) {
+    for (const col of ["性能", "TPS", "首字s"] as const)
+      expect([...rows].sort((a, b) => compare(a, b, col, reverse)).at(-1)).toBe(missing);
+    expect([...rows].sort((a, b) => compare(a, b, "智商", reverse)).at(-1)).toBe(single);
+  }
+});
 
 test("filter combines model fragments and exact effort labels", () => {
   expect(matchesModel({ ...four[0], effort: "high" }, "Astra high")).toBe(true);
@@ -185,9 +296,10 @@ test("latest orders by release, breaks ties by id and skips unknown and pinned c
     other("a", "2026-12-02"),
     ...rows,
   ];
-  expect(sidebar(list, settings)).toEqual({ pinned: [rows[1], rows[0]], latest: [rows[2], list[3]] });
-  expect(sidebar(list, { ...settings, latest: 5 }).latest).toHaveLength(4);
-  expect(sidebar(list, { ...settings, latest: 0 }).latest).toEqual([]);
+  const pins = migratePins(list, settings);
+  expect(sidebar(list, { pins })).toEqual([rows[2], list[3], rows[1], rows[0]]);
+  expect(migratePins(list, { pins })).toEqual(pins);
+  expect(sidebar(list, { pins: [] })).toEqual([]);
 });
 test("latest vendor keeps the representative when only another effort is pinned", () => {
   const medium = { ...four[0], model: "gpt-6.3-astra", key: "gpt-6.3-astra:medium", released: "2026-12-11" };
@@ -195,11 +307,8 @@ test("latest vendor keeps the representative when only another effort is pinned"
   const google = { ...medium, key: "gemini-helium:medium", model: "gemini-helium", released: "2026-12-18" };
   const rows = [google, high, medium];
   const settings = { pins: [high.key], latest: 1 };
-  expect(sidebar(rows, settings).latest).toEqual([google]);
-  expect(sidebar(rows, { ...settings, latestVendor: "OpenAI" })).toEqual({
-    latest: [medium],
-    pinned: [high],
-  });
+  expect(migratePins(rows, settings)).toEqual([google.key, high.key]);
+  expect(migratePins(rows, { ...settings, latestVendor: "OpenAI" })).toEqual([medium.key, high.key]);
 });
 test("release dates exclude reseller dates, impossible days and upcoming models", () => {
   const dates = releaseDates(
@@ -220,7 +329,7 @@ test("release dates exclude reseller dates, impossible days and upcoming models"
 test("performance pins do not hide task scores", () => {
   const settings: Settings = { pins: ["performance:codex:astra"], latest: 4 };
   const row = { ...four[0], released: "2026-12-01" };
-  expect(sidebar([row], settings)).toEqual({ pinned: [], latest: [row] });
+  expect(migratePins([row], settings)).toEqual([row.key, ...settings.pins]);
   settings.preferredHarness = "Pi";
   const added = { ...four[1], harness: "Pi" };
   expect(representatives([...four, added], settings)).toContain(added);
@@ -286,9 +395,25 @@ test("missing costs sort last in both directions and never appear free", () => {
   expect(numeric(four[2].cost, 2)).toBe("—");
   expect(numeric(0.003, 2)).toBe("<0.01");
   for (const reverse of [true, false])
-    expect([...four].sort((a, b) => compare(a, b, 2, reverse)).at(-1)).toBe(four[2]);
+    expect([...four].sort((a, b) => compare(a, b, "美元", reverse)).at(-1)).toBe(four[2]);
 });
 test("compact columns fit the sidebar including persistent", () => {
-  expect(compact(four[1])).toBe("persistent 126.8  27.4  5.32");
-  expect(compact(four[0]).length).toBe(28);
+  expect(compact(four[1])).toEqual(["persistent", "126.83", "27.42", "5.321"]);
+  expect(compact(four[2]).join(" ")).not.toContain("—");
+  expect(compact({ ...four[0], cost: 0.001 })).toContain("0.001");
+  const row = { ...four[1], speed: { ...four[0], score: 2061.4, waitSeconds: 4.15, outputRate: 155.5 } };
+  expect(compact(row)).toEqual(compact(four[1]));
+  expect(compact(row, true, 1)).toEqual(["persistent", "2061", "4.15", "156", "100.0%"]);
+  expect(compact(row, true, 0.0001)).toContain("<0.1%");
+  expect(compact(row, true, 0)).toContain("0.0%");
+});
+test("NEW covers exactly 30 days, excluding missing and future dates", () => {
+  const now = Date.parse("2026-12-23T23:00:00Z");
+  expect(["2026-11-23", "2026-11-24", "2026-12-24", undefined].map((d) => isNew(d, now))).toEqual([
+    false,
+    true,
+    false,
+    false,
+  ]);
+  expect(matchesModel({ ...four[0], model: "gemini-neon" }, "on")).toBe(false);
 });
